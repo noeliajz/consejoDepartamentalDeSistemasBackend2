@@ -1,5 +1,9 @@
 from flask import Flask
 from flask_cors import CORS
+from dotenv import load_dotenv
+load_dotenv()  # Carga las variables del archivo .env
+from app.routes.chat_routes import chat_bp
+
 
 from app.routes.expediente_routes import expediente_bp
 from app.routes.usuario_routes import usuario_bp
@@ -49,6 +53,7 @@ app.register_blueprint(consejero_bp, url_prefix="/api")
 app.register_blueprint(licencia_bp, url_prefix="/api")
 app.register_blueprint(constitucion_bp, url_prefix="/api")
 app.register_blueprint(comision_consejero_bp, url_prefix="/api")
+app.register_blueprint(chat_bp, url_prefix="/api")
 
 if __name__ == "__main__":
     app.run(debug=True)
