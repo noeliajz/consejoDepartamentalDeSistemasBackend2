@@ -1,347 +1,150 @@
-# app/controllers/asistencia_controller.py
-
-from flask import request, jsonify
-from bson import ObjectId
-
-from app.models.asistencia_model import (
-    asistencias_collection
-)
-
-from app.models.reunion_model import (
-    reuniones_collection
+from datetime import date
+from flask import g, jsonify, request
+from app.config.db import execute, query
+from app.services.audit_service import registrar_auditoria
+from app.services.auth_service import roles_required, token_required
+from app.services.consejo_rules_service import (
+    consejero_en_licencia,
+    recalcular_asistencia_y_bajas,
 )
 
 
-# =========================
-# CREAR
-# =========================
+def _actualizar_quorum_reunion(id_reunion: int):
+    cnt = query(
+        "SELECT COUNT(*) AS total FROM asistencia WHERE ID_Reunion = %s AND estado = 'presente'",
+        (id_reunion,),
+        one=True,
+    )
+    execute(
+        "UPDATE reunion SET quorumPresente = %s WHERE ID_Reunion = %s",
+        (int((cnt or {}).get("total") or 0), id_reunion),
+    )
+
+
+@roles_required("administrador", "director", "secretaria")
 def crear_asistencia():
     try:
-        datos = request.json
+        data = request.get_json(silent=True) or {}
+        id_reunion = data.get("ID_Reunion")
+        id_consejero = data.get("ID_Consejero")
+        estado = (data.get("estado") or "presente").strip().lower()
+        if estado not in ("presente", "ausente"):
+            return jsonify({"error": "Estado inválido. Use 'presente' o 'ausente'."}), 400
+        if not id_reunion or not id_consejero:
+            return jsonify({"error": "ID_Reunion e ID_Consejero son obligatorios."}), 400
 
-        nueva_asistencia = {
+        reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (id_reunion,), one=True)
+        if not reunion:
+            return jsonify({"error": "Reunión no encontrada"}), 404
+        if reunion.get("estado") == "Cerrada":
+            return jsonify({"error": "La reunión está cerrada; no puede modificarse la asistencia."}), 409
 
-            "fecha": datos.get(
-                "fecha"
-            ),
+        fecha_asist = data.get("fecha") or str(reunion.get("fecha") or date.today().isoformat())
+        en_lic = consejero_en_licencia(int(id_consejero), date.fromisoformat(str(fecha_asist)[:10]))
 
-            # Presente o Ausente
-            "estado": datos.get(
-                "estado"
-            ),
-
-            # Si o No
-            "licencia": datos.get(
-                "licencia"
-            ),
-            # RELACION CON CONSEJERO
-            "consejero_id": datos.get(
-                "consejero_id"
-            ),
-
-            # RELACION CON REUNION
-            "reunion_id": datos.get(
-                "reunion_id"
-            )
-        }
-
-        resultado = (
-            asistencias_collection.insert_one(
-                nueva_asistencia
-            )
+        ya = query(
+            "SELECT ID_Asistencia FROM asistencia WHERE ID_Reunion = %s AND ID_Consejero = %s",
+            (id_reunion, id_consejero),
+            one=True,
         )
+        if ya:
+            execute("UPDATE asistencia SET estado = %s, fecha = %s WHERE ID_Asistencia = %s", (estado, fecha_asist, ya["ID_Asistencia"]))
+            aid = ya["ID_Asistencia"]
+        else:
+            aid = execute(
+                "INSERT INTO asistencia (ID_Consejero, ID_Reunion, estado, fecha) VALUES (%s, %s, %s, %s)",
+                (id_consejero, id_reunion, estado, fecha_asist),
+            )
 
+        _actualizar_quorum_reunion(int(id_reunion))
+        anio = reunion.get("anioLectivo") or int(str(fecha_asist)[:4])
+        novedad = recalcular_asistencia_y_bajas(int(id_consejero), anio=anio, usuario_actor=g.current_user)
+        registrar_auditoria("REGISTRAR_ASISTENCIA", "asistencia", aid, {"ID_Reunion": id_reunion, "ID_Consejero": id_consejero, "estado": estado, "enLicencia": en_lic})
         return jsonify({
-            "mensaje":
-                "Asistencia creada correctamente",
-
-            "id":
-                str(
-                    resultado.inserted_id
-                )
+            "mensaje": "Asistencia registrada correctamente",
+            "ID_Asistencia": aid,
+            "justificadaPorLicencia": en_lic and estado == "ausente",
+            "evaluacion_faltas": novedad,
         }), 201
-
     except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+        return jsonify({"error": f"Error al registrar asistencia: {str(e)}"}), 500
 
 
-# =========================
-# OBTENER TODAS
-# =========================
+@token_required
 def obtener_asistencias():
     try:
-        asistencias = []
-
-        for asistencia in (
-            asistencias_collection.find()
-        ):
-
-            asistencia["_id"] = str(
-                asistencia["_id"]
-            )
-
-            # =========================
-            # RELACION CON REUNION
-            # =========================
-            reunion = None
-
-            reunion_id = asistencia.get(
-                "reunion_id"
-            )
-
-            if reunion_id:
-
-                # si viene string
-                if isinstance(
-                    reunion_id,
-                    str
-                ):
-
-                    reunion = (
-                        reuniones_collection.find_one({
-                            "_id":
-                                ObjectId(
-                                    reunion_id
-                                )
-                        })
-                    )
-
-                # si viene ObjectId
-                else:
-
-                    reunion = (
-                        reuniones_collection.find_one({
-                            "_id":
-                                reunion_id
-                        })
-                    )
-
-            # =========================
-            # DATOS REUNION
-            # =========================
-            if reunion:
-
-                asistencia["reunion"] = {
-                    "_id":
-                        str(
-                            reunion["_id"]
-                        ),
-
-                    "tema":
-                        reunion.get(
-                            "tema",
-                            ""
-                        ),
-
-                    "fecha":
-                        reunion.get(
-                            "fecha",
-                            ""
-                        )
-                }
-
-            else:
-
-                asistencia["reunion"] = None
-
-            asistencias.append(
-                asistencia
-            )
-
-        return jsonify(
-            asistencias
-        ), 200
-
+        id_reunion = request.args.get("ID_Reunion")
+        id_consejero = request.args.get("ID_Consejero")
+        sql = """
+            SELECT a.*, u.ID_Usuario, u.nombre, u.apellido, u.claustro, u.tipo,
+                   r.fecha AS reunion_fecha, r.tipo AS reunion_tipo, r.subtipo AS reunion_subtipo
+            FROM asistencia a
+            JOIN consejero c ON c.ID_Consejero = a.ID_Consejero
+            JOIN usuario u ON u.ID_Usuario = c.ID_Usuario
+            LEFT JOIN reunion r ON r.ID_Reunion = a.ID_Reunion
+            WHERE 1=1
+        """
+        params = []
+        if id_reunion:
+            sql += " AND a.ID_Reunion = %s"
+            params.append(id_reunion)
+        if id_consejero:
+            sql += " AND a.ID_Consejero = %s"
+            params.append(id_consejero)
+        sql += " ORDER BY a.fecha DESC, a.ID_Asistencia DESC"
+        rows = query(sql, tuple(params))
+        for r in rows:
+            if r.get("fecha"):
+                r["fecha"] = str(r["fecha"])
+            if r.get("reunion_fecha"):
+                r["reunion_fecha"] = str(r["reunion_fecha"])
+        return jsonify(rows), 200
     except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+        return jsonify({"error": f"Error al obtener asistencias: {str(e)}"}), 500
 
 
-# =========================
-# OBTENER POR ID
-# =========================
+@token_required
 def obtener_asistencia_por_id(id):
-    try:
-        asistencia = (
-            asistencias_collection.find_one({
-                "_id": ObjectId(id)
-            })
-        )
-
-        if not asistencia:
-
-            return jsonify({
-                "error":
-                    "Asistencia no encontrada"
-            }), 404
-
-        asistencia["_id"] = str(
-            asistencia["_id"]
-        )
-
-        # =========================
-        # RELACION CON REUNION
-        # =========================
-        reunion = None
-
-        reunion_id = asistencia.get(
-            "reunion_id"
-        )
-
-        if reunion_id:
-
-            if isinstance(
-                reunion_id,
-                str
-            ):
-
-                reunion = (
-                    reuniones_collection.find_one({
-                        "_id":
-                            ObjectId(
-                                reunion_id
-                            )
-                    })
-                )
-
-            else:
-
-                reunion = (
-                    reuniones_collection.find_one({
-                        "_id":
-                            reunion_id
-                    })
-                )
-
-        if reunion:
-
-            asistencia["reunion"] = {
-
-                "_id":
-                    str(
-                        reunion["_id"]
-                    ),
-
-                "tema":
-                    reunion.get(
-                        "tema",
-                        ""
-                    ),
-
-                "fecha":
-                    reunion.get(
-                        "fecha",
-                        ""
-                    )
-            }
-
-        else:
-
-            asistencia["reunion"] = None
-
-        return jsonify(
-            asistencia
-        ), 200
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+    row = query("SELECT * FROM asistencia WHERE ID_Asistencia = %s", (id,), one=True)
+    if not row:
+        return jsonify({"error": "Asistencia no encontrada"}), 404
+    return jsonify(row), 200
 
 
-# =========================
-# ACTUALIZAR
-# =========================
+@roles_required("administrador", "director", "secretaria")
 def actualizar_asistencia(id):
     try:
-        datos = request.json
+        existente = query("SELECT * FROM asistencia WHERE ID_Asistencia = %s", (id,), one=True)
+        if not existente:
+            return jsonify({"error": "Asistencia no encontrada"}), 404
+        reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (existente["ID_Reunion"],), one=True)
+        if reunion and reunion.get("estado") == "Cerrada":
+            return jsonify({"error": "No se puede modificar asistencia de una sesión cerrada."}), 409
 
-        asistencia_actualizada = {
-
-            "fecha": datos.get(
-                "fecha"
-            ),
-
-            "estado": datos.get(
-                "estado"
-            ),
-
-            "licencia": datos.get(
-                "licencia"
-            ),
-
-            "reunion_id": datos.get(
-                "reunion_id"
-            ),
-            "consejero_id": datos.get(
-                "consejero_id"
-            )
-        }
-
-        resultado = (
-            asistencias_collection.update_one(
-                {
-                    "_id":
-                        ObjectId(id)
-                },
-                {
-                    "$set":
-                        asistencia_actualizada
-                }
-            )
-        )
-
-        if resultado.matched_count == 0:
-
-            return jsonify({
-                "error":
-                    "Asistencia no encontrada"
-            }), 404
-
-        return jsonify({
-            "mensaje":
-                "Asistencia actualizada correctamente"
-        }), 200
-
+        data = request.get_json(silent=True) or {}
+        estado = (data.get("estado") or existente["estado"]).strip().lower()
+        if estado not in ("presente", "ausente"):
+            return jsonify({"error": "Estado inválido"}), 400
+        execute("UPDATE asistencia SET estado = %s WHERE ID_Asistencia = %s", (estado, id))
+        _actualizar_quorum_reunion(existente["ID_Reunion"])
+        anio = (reunion or {}).get("anioLectivo") or date.today().year
+        novedad = recalcular_asistencia_y_bajas(existente["ID_Consejero"], anio=anio, usuario_actor=g.current_user)
+        registrar_auditoria("ACTUALIZAR_ASISTENCIA", "asistencia", id, {"estado": estado})
+        return jsonify({"mensaje": "Asistencia actualizada", "evaluacion_faltas": novedad}), 200
     except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+        return jsonify({"error": f"Error al actualizar asistencia: {str(e)}"}), 500
 
 
-# =========================
-# ELIMINAR
-# =========================
+@roles_required("administrador", "secretaria")
 def eliminar_asistencia(id):
-    try:
-        resultado = (
-            asistencias_collection.delete_one({
-                "_id":
-                    ObjectId(id)
-            })
-        )
-
-        if resultado.deleted_count == 0:
-
-            return jsonify({
-                "error":
-                    "Asistencia no encontrada"
-            }), 404
-
-        return jsonify({
-            "mensaje":
-                "Asistencia eliminada correctamente"
-        }), 200
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+    existente = query("SELECT * FROM asistencia WHERE ID_Asistencia = %s", (id,), one=True)
+    if not existente:
+        return jsonify({"error": "Asistencia no encontrada"}), 404
+    reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (existente["ID_Reunion"],), one=True)
+    if reunion and reunion.get("estado") == "Cerrada":
+        return jsonify({"error": "No se puede eliminar asistencia de una sesión cerrada."}), 409
+    execute("DELETE FROM asistencia WHERE ID_Asistencia = %s", (id,))
+    _actualizar_quorum_reunion(existente["ID_Reunion"])
+    recalcular_asistencia_y_bajas(existente["ID_Consejero"], anio=(reunion or {}).get("anioLectivo") or date.today().year)
+    registrar_auditoria("ELIMINAR_ASISTENCIA", "asistencia", id, "Eliminada")
+    return jsonify({"mensaje": "Asistencia eliminada"}), 200

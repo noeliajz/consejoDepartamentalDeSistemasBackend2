@@ -1,383 +1,182 @@
-from flask import request, jsonify
-from bson import ObjectId
-
-from app.models.notificacion_model import (
-    notificaciones_collection
+import os
+from datetime import date
+from flask import current_app, jsonify, request
+from app.config.db import execute, query
+from app.services.audit_service import registrar_auditoria
+from app.services.auth_service import roles_required, token_required
+from app.services.consejo_rules_service import consejero_en_licencia
+from app.services.notification_service import (
+    construir_link_whatsapp,
+    registrar_y_enviar_notificacion,
+    verificar_token_whatsapp_meta,
 )
 
-from app.models.consejero_model import (
-    consejeros_collection
-)
 
-from app.models.citacion_model import (
-    citaciones_collection
-)
-
-
-# ==========================================
-# CONVERTIR OBJECTID A STRING
-# ==========================================
-def convertir_objectid(documento):
-
-    # LISTA
-    if isinstance(documento, list):
-
-        return [
-            convertir_objectid(item)
-            for item in documento
-        ]
-
-    # DICCIONARIO
-    elif isinstance(documento, dict):
-
-        nuevo_documento = {}
-
-        for key, value in documento.items():
-
-            # OBJECTID
-            if isinstance(value, ObjectId):
-
-                nuevo_documento[key] = str(value)
-
-            # DICCIONARIO
-            elif isinstance(value, dict):
-
-                nuevo_documento[key] = convertir_objectid(value)
-
-            # LISTA
-            elif isinstance(value, list):
-
-                nuevo_documento[key] = convertir_objectid(value)
-
-            # OTROS
-            else:
-
-                nuevo_documento[key] = value
-
-        return nuevo_documento
-
-    return documento
+@token_required
+def estado_config_notificaciones():
+    meta_ok = bool(os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip() and os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip())
+    smtp_ok = bool(os.getenv("SMTP_HOST", "").strip() and os.getenv("SMTP_USER", "").strip() and os.getenv("SMTP_PASSWORD", "").strip())
+    meta_valido = meta_ok
+    meta_error = None
+    if meta_ok and not current_app.config.get("TESTING"):
+        estado_meta = verificar_token_whatsapp_meta()
+        meta_valido = estado_meta["valido"]
+        meta_error = estado_meta["error"]
+    return jsonify({
+        "whatsapp_meta_configurado": meta_ok,
+        "whatsapp_meta_valido": meta_valido,
+        "whatsapp_meta_error": meta_error,
+        "smtp_configurado": smtp_ok,
+    }), 200
 
 
-# ==========================================
-# CREAR
-# ==========================================
-def crear_notificacion():
-
+@roles_required("administrador", "director", "secretaria")
+def enviar_notificaciones():
+    """
+    Envía notificaciones reales por WhatsApp (Meta Business API o enlace wa.me) y/o Email (SMTP)
+    a una lista de usuarioIds, consejeroIds o a todos los consejeros activos, guardando historial en BD.
+    """
     try:
+        data = request.get_json(silent=True) or {}
+        asunto = (data.get("asunto") or "Comunicación Oficial — Consejo Departamental de Sistemas UTN FRT").strip()
+        mensaje = (data.get("mensaje") or data.get("contenido") or "").strip()
+        canales = data.get("canales") or ["whatsapp", "email"]
+        if isinstance(canales, str):
+            canales = [canales]
+        if not mensaje:
+            return jsonify({"error": "El contenido del mensaje es obligatorio."}), 400
 
-        datos = request.json
+        usuario_ids = data.get("usuarioIds") or []
+        consejero_ids = data.get("consejeroIds") or []
+        solo_activos = data.get("soloActivos", True)
+        id_citacion = data.get("ID_Citacion")
 
-        # ==========================================
-        # VALIDAR CAMPOS
-        # ==========================================
-        campos = [
-            "idConsejero",
-            "idCitacion",
-            "contenido",
-            "fechaEnvio",
-            "canal",
-            "estado"
-        ]
+        destinatarios = []
+        if usuario_ids:
+            ph = ",".join(["%s"] * len(usuario_ids))
+            destinatarios = query(f"SELECT * FROM usuario WHERE ID_Usuario IN ({ph})", tuple(usuario_ids))
+        elif consejero_ids:
+            ph = ",".join(["%s"] * len(consejero_ids))
+            destinatarios = query(
+                f"SELECT u.*, c.ID_Consejero FROM consejero c JOIN usuario u ON u.ID_Usuario = c.ID_Usuario WHERE c.ID_Consejero IN ({ph})",
+                tuple(consejero_ids),
+            )
+        else:
+            # Por defecto, todos los consejeros activos (sin licencia si solo_activos=True)
+            rows = query(
+                "SELECT u.*, c.ID_Consejero FROM consejero c JOIN usuario u ON u.ID_Usuario = c.ID_Usuario WHERE u.estado = 'Activo'"
+            )
+            destinatarios = [
+                r for r in rows
+                if not solo_activos or not consejero_en_licencia(r["ID_Consejero"])
+            ]
 
-        for campo in campos:
+        if not destinatarios:
+            return jsonify({"error": "No se encontraron destinatarios habilitados."}), 400
 
-            if campo not in datos:
-
-                return jsonify({
-                    "error": f"Falta el campo {campo}"
-                }), 400
-
-        # ==========================================
-        # VALIDAR CONSEJERO
-        # ==========================================
-        consejero = consejeros_collection.find_one({
-            "_id": ObjectId(datos["idConsejero"])
-        })
-
-        if not consejero:
-
-            return jsonify({
-                "error": "Consejero no encontrado"
-            }), 404
-
-        # ==========================================
-        # VALIDAR CITACION
-        # ==========================================
-        citacion = citaciones_collection.find_one({
-            "_id": ObjectId(datos["idCitacion"])
-        })
-
-        if not citacion:
-
-            return jsonify({
-                "error": "Citacion no encontrada"
-            }), 404
-
-        # ==========================================
-        # CREAR NOTIFICACION
-        # ==========================================
-        nueva_notificacion = {
-
-            "idConsejero": datos["idConsejero"],
-
-            "idCitacion": datos["idCitacion"],
-
-            "contenido": datos["contenido"],
-
-            "fechaEnvio": datos["fechaEnvio"],
-
-            "canal": datos["canal"],
-
-            "estado": datos["estado"]
-        }
-
-        resultado = notificaciones_collection.insert_one(
-            nueva_notificacion
-        )
-
-        return jsonify({
-            "mensaje": "Notificacion creada correctamente",
-            "id": str(resultado.inserted_id)
-        }), 201
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
-
-
-# ==========================================
-# OBTENER TODAS
-# ==========================================
-def obtener_notificaciones():
-
-    try:
-
-        lista = []
-
-        for notificacion in notificaciones_collection.find():
-
-            notificacion = convertir_objectid(
-                notificacion
+        resultados = []
+        for u in destinatarios:
+            resultados.extend(
+                registrar_y_enviar_notificacion(
+                    u,
+                    asunto,
+                    mensaje,
+                    canales=canales,
+                    id_citacion=id_citacion,
+                )
             )
 
-            # ==========================================
-            # RELACION CONSEJERO
-            # ==========================================
-            consejero = None
-
-            if "idConsejero" in notificacion:
-
-                consejero = consejeros_collection.find_one({
-                    "_id": ObjectId(
-                        notificacion["idConsejero"]
-                    )
-                })
-
-                if consejero:
-
-                    consejero = convertir_objectid(
-                        consejero
-                    )
-
-            # ==========================================
-            # RELACION CITACION
-            # ==========================================
-            citacion = None
-
-            if "idCitacion" in notificacion:
-
-                citacion = citaciones_collection.find_one({
-                    "_id": ObjectId(
-                        notificacion["idCitacion"]
-                    )
-                })
-
-                if citacion:
-
-                    citacion = convertir_objectid(
-                        citacion
-                    )
-
-            # ==========================================
-            # AGREGAR RELACIONES
-            # ==========================================
-            notificacion["consejero"] = consejero
-
-            notificacion["citacion"] = citacion
-
-            lista.append(notificacion)
-
-        return jsonify(lista), 200
-
-    except Exception as e:
-
+        registrar_auditoria("ENVIAR_NOTIFICACIONES", "notificacion", None, {"cantidad": len(resultados), "canales": canales, "asunto": asunto})
         return jsonify({
-            "error": str(e)
-        }), 500
+            "mensaje": f"Se procesaron {len(resultados)} envíos en {len(destinatarios)} destinatario(s).",
+            "resultados": resultados,
+        }), 201
+    except Exception as e:
+        return jsonify({"error": f"Error al enviar notificaciones: {str(e)}"}), 500
 
 
-# ==========================================
-# OBTENER POR ID
-# ==========================================
+@roles_required("administrador", "director", "secretaria")
+def crear_notificacion():
+    try:
+        data = request.get_json(silent=True) or {}
+        contenido = (data.get("contenido") or data.get("mensaje") or "").strip()
+        if not contenido:
+            return jsonify({"error": "El contenido es obligatorio"}), 400
+        nid = execute(
+            """
+            INSERT INTO notificacion (ID_Citacion, ID_Usuario, destinatario, asunto, contenido, fechaEnvio, canal, proveedor, estado)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                data.get("ID_Citacion"),
+                data.get("ID_Usuario"),
+                data.get("destinatario"),
+                data.get("asunto") or "Notificación UTN-FRT",
+                contenido,
+                data.get("fechaEnvio") or date.today().isoformat(),
+                data.get("canal") or "WhatsApp",
+                data.get("proveedor") or "manual",
+                data.get("estado") or "Enviada",
+            ),
+        )
+        return jsonify({"mensaje": "Notificación registrada", "ID_Notificacion": nid}), 201
+    except Exception as e:
+        return jsonify({"error": f"Error al crear notificación: {str(e)}"}), 500
+
+
+@token_required
+def obtener_notificaciones():
+    try:
+        canal = (request.args.get("canal") or "").strip()
+        sql = """
+            SELECT n.*, u.nombre AS usuario_nombre, u.apellido AS usuario_apellido, u.mail AS usuario_mail, u.celular AS usuario_celular
+            FROM notificacion n
+            LEFT JOIN usuario u ON u.ID_Usuario = n.ID_Usuario
+            WHERE 1=1
+        """
+        params = []
+        if canal:
+            sql += " AND LOWER(n.canal) = LOWER(%s)"
+            params.append(canal)
+        sql += " ORDER BY n.ID_Notificacion DESC LIMIT 200"
+        rows = query(sql, tuple(params))
+        for r in rows:
+            if r.get("fechaEnvio"):
+                r["fechaEnvio"] = str(r["fechaEnvio"])
+            if (r.get("canal") or "").lower() == "whatsapp":
+                tel = r.get("usuario_celular") or r.get("destinatario")
+                if tel and any(ch.isdigit() for ch in str(tel)):
+                    r["wa_link"] = construir_link_whatsapp(str(tel), r.get("contenido") or "")
+        return jsonify(rows), 200
+    except Exception as e:
+        return jsonify({"error": f"Error al obtener notificaciones: {str(e)}"}), 500
+
+
+@token_required
 def obtener_notificacion_por_id(id):
-
-    try:
-
-        notificacion = notificaciones_collection.find_one({
-            "_id": ObjectId(id)
-        })
-
-        if not notificacion:
-
-            return jsonify({
-                "error": "Notificacion no encontrada"
-            }), 404
-
-        notificacion = convertir_objectid(
-            notificacion
-        )
-
-        # ==========================================
-        # RELACION CONSEJERO
-        # ==========================================
-        consejero = None
-
-        if "idConsejero" in notificacion:
-
-            consejero = consejeros_collection.find_one({
-                "_id": ObjectId(
-                    notificacion["idConsejero"]
-                )
-            })
-
-            if consejero:
-
-                consejero = convertir_objectid(
-                    consejero
-                )
-
-        # ==========================================
-        # RELACION CITACION
-        # ==========================================
-        citacion = None
-
-        if "idCitacion" in notificacion:
-
-            citacion = citaciones_collection.find_one({
-                "_id": ObjectId(
-                    notificacion["idCitacion"]
-                )
-            })
-
-            if citacion:
-
-                citacion = convertir_objectid(
-                    citacion
-                )
-
-        # ==========================================
-        # AGREGAR RELACIONES
-        # ==========================================
-        notificacion["consejero"] = consejero
-
-        notificacion["citacion"] = citacion
-
-        return jsonify(notificacion), 200
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+    row = query("SELECT * FROM notificacion WHERE ID_Notificacion = %s", (id,), one=True)
+    if not row:
+        return jsonify({"error": "Notificación no encontrada"}), 404
+    return jsonify(row), 200
 
 
-# ==========================================
-# ACTUALIZAR
-# ==========================================
+@roles_required("administrador", "director", "secretaria")
 def actualizar_notificacion(id):
-
-    try:
-
-        datos = request.json
-
-        # ==========================================
-        # VALIDAR CONSEJERO
-        # ==========================================
-        if "idConsejero" in datos:
-
-            consejero = consejeros_collection.find_one({
-                "_id": ObjectId(datos["idConsejero"])
-            })
-
-            if not consejero:
-
-                return jsonify({
-                    "error": "Consejero no encontrado"
-                }), 404
-
-        # ==========================================
-        # VALIDAR CITACION
-        # ==========================================
-        if "idCitacion" in datos:
-
-            citacion = citaciones_collection.find_one({
-                "_id": ObjectId(datos["idCitacion"])
-            })
-
-            if not citacion:
-
-                return jsonify({
-                    "error": "Citacion no encontrada"
-                }), 404
-
-        resultado = notificaciones_collection.update_one(
-            {"_id": ObjectId(id)},
-            {"$set": datos}
-        )
-
-        if resultado.matched_count == 0:
-
-            return jsonify({
-                "error": "Notificacion no encontrada"
-            }), 404
-
-        return jsonify({
-            "mensaje": "Notificacion actualizada correctamente"
-        }), 200
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+    existente = query("SELECT * FROM notificacion WHERE ID_Notificacion = %s", (id,), one=True)
+    if not existente:
+        return jsonify({"error": "Notificación no encontrada"}), 404
+    data = request.get_json(silent=True) or {}
+    execute(
+        "UPDATE notificacion SET contenido = %s, estado = %s, canal = %s WHERE ID_Notificacion = %s",
+        (data.get("contenido", existente["contenido"]), data.get("estado", existente["estado"]), data.get("canal", existente["canal"]), id),
+    )
+    return obtener_notificacion_por_id(id)
 
 
-# ==========================================
-# ELIMINAR
-# ==========================================
+@roles_required("administrador", "secretaria")
 def eliminar_notificacion(id):
-
-    try:
-
-        resultado = notificaciones_collection.delete_one({
-            "_id": ObjectId(id)
-        })
-
-        if resultado.deleted_count == 0:
-
-            return jsonify({
-                "error": "Notificacion no encontrada"
-            }), 404
-
-        return jsonify({
-            "mensaje": "Notificacion eliminada correctamente"
-        }), 200
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+    existente = query("SELECT * FROM notificacion WHERE ID_Notificacion = %s", (id,), one=True)
+    if not existente:
+        return jsonify({"error": "Notificación no encontrada"}), 404
+    execute("DELETE FROM notificacion WHERE ID_Notificacion = %s", (id,))
+    return jsonify({"mensaje": "Notificación eliminada"}), 200

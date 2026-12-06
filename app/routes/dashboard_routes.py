@@ -1,267 +1,109 @@
-# app/routes/dashboard_routes.py
-
+from datetime import date
 from flask import Blueprint, jsonify
-from datetime import datetime
+from app.config.db import query
+from app.services.audit_service import obtener_parametro
+from app.services.auth_service import token_required
+from app.services.consejo_rules_service import consejero_en_licencia
 
-from app.config.db import db
+dashboard_bp = Blueprint("dashboard_bp", __name__)
 
-dashboard_bp = Blueprint("dashboard", __name__)
 
 @dashboard_bp.route("/dashboard", methods=["GET"])
-def obtener_dashboard():
-
+@token_required
+def get_dashboard():
     try:
+        hoy = date.today().isoformat()
+        anio = date.today().year
 
-        # =====================================================
-        # COLECCIONES
-        # USA EXACTAMENTE LOS NOMBRES DE TUS MODELOS
-        # =====================================================
+        tot_exp = query("SELECT COUNT(*) AS c FROM expediente", one=True)["c"]
+        exp_semana = query(
+            "SELECT COUNT(*) AS c FROM expediente WHERE YEARWEEK(fechaCreacion, 1) = YEARWEEK(CURDATE(), 1)",
+            one=True,
+        )["c"]
+        actas_total = query("SELECT COUNT(*) AS c FROM acta", one=True)["c"]
+        actas_borrador = query("SELECT COUNT(*) AS c FROM acta WHERE estado = 0", one=True)["c"]
+        disp_total = query("SELECT COUNT(*) AS c FROM disposicion", one=True)["c"]
 
-        expedientes_collection = db["expedientes"]
-        usuarios_collection = db["usuarios"]
-        reuniones_collection = db["reuniones"]
-        temas_collection = db["temas"]
-        notificaciones_collection = db["notificaciones"]
-        actas_collection = db["actas_reunion"]
-        votaciones_collection = db["votaciones"]
-
-        # =====================================================
-        # CONTADORES
-        # =====================================================
-
-        expedientes_activos = expedientes_collection.count_documents({})
-
-        expedientes_semana = expedientes_collection.count_documents({})
-
-        consejeros_activos = usuarios_collection.count_documents({
-            "role": "consejero"
-        })
-
-        consejeros_licencia = usuarios_collection.count_documents({
-            "licencia": True
-        })
-
-        actas_pendientes = actas_collection.count_documents({
-            "estado": "Pendiente"
-        })
-
-        # =====================================================
-        # PROXIMA REUNION
-        # =====================================================
-
-        proxima_reunion_db = reuniones_collection.find_one(
-            sort=[("fecha", 1)]
+        cons_rows = query(
+            "SELECT c.ID_Consejero, c.faltasConsecutivas, c.faltasAlternas, u.nombre, u.apellido, u.estado FROM consejero c JOIN usuario u ON u.ID_Usuario = c.ID_Usuario"
         )
+        cons_activos = sum(1 for c in cons_rows if c["estado"] == "Activo" and not consejero_en_licencia(c["ID_Consejero"]))
+        cons_licencia = sum(1 for c in cons_rows if c["estado"] == "Activo" and consejero_en_licencia(c["ID_Consejero"]))
+        cons_baja = sum(1 for c in cons_rows if c["estado"] == "Baja")
 
-        fecha_reunion = "Sin fecha"
+        proxima_reunion = query(
+            "SELECT * FROM reunion WHERE fecha >= %s ORDER BY fecha ASC LIMIT 1",
+            (hoy,),
+            one=True,
+        ) or query("SELECT * FROM reunion ORDER BY fecha DESC LIMIT 1", one=True)
+        if proxima_reunion:
+            for k in ("fecha", "horaInicio", "horaCierre"):
+                if proxima_reunion.get(k):
+                    proxima_reunion[k] = str(proxima_reunion[k])
 
-        if proxima_reunion_db:
-
-            if "fecha" in proxima_reunion_db:
-
-                try:
-
-                    fecha_reunion = proxima_reunion_db[
-                        "fecha"
-                    ].strftime("%d/%m/%Y")
-
-                except:
-
-                    fecha_reunion = str(
-                        proxima_reunion_db["fecha"]
-                    )
-
-        # =====================================================
-        # EXPEDIENTES RECIENTES
-        # =====================================================
-
-        expedientes_recientes = list(
-            expedientes_collection.find()
-            .sort("_id", -1)
-            .limit(5)
+        ultimos_exp = query(
+            "SELECT e.*, c.nombre AS comision_nombre FROM expediente e LEFT JOIN comision c ON c.ID_Comision = e.ID_Comision ORDER BY e.ID_Expediente DESC LIMIT 5"
         )
+        for e in ultimos_exp:
+            if e.get("fechaCreacion"):
+                e["fechaCreacion"] = str(e["fechaCreacion"])
 
-        for exp in expedientes_recientes:
+        estados_exp = query("SELECT estado, COUNT(*) AS cantidad FROM expediente GROUP BY estado")
+        ultimos_temas = query("SELECT ID_Tema, descripcion, categoria, despacho, estado, orden FROM tema ORDER BY COALESCE(orden, 99) ASC, ID_Tema DESC LIMIT 5")
+        ultimas_notif = query("SELECT ID_Notificacion, asunto, canal, destinatario, estado, fechaEnvio FROM notificacion ORDER BY ID_Notificacion DESC LIMIT 5")
+        for n in ultimas_notif:
+            if n.get("fechaEnvio"):
+                n["fechaEnvio"] = str(n["fechaEnvio"])
 
-            exp["_id"] = str(exp["_id"])
-
-            if "codigo" not in exp:
-                exp["codigo"] = "Sin código"
-
-            if "tema" not in exp:
-                exp["tema"] = "Sin tema"
-
-            if "estado" not in exp:
-                exp["estado"] = "Ingresado"
-
-        # =====================================================
-        # ESTADOS DE EXPEDIENTES
-        # =====================================================
-
-        total_expedientes = max(expedientes_activos, 1)
-
-        estadosExpedientes = [
-
-            {
-                "nombre": "Ingresado",
-                "cantidad": expedientes_collection.count_documents({
-                    "estado": "Ingresado"
-                }),
-                "total": total_expedientes,
-                "color": "bg-blue-500"
-            },
-
-            {
-                "nombre": "Comisión",
-                "cantidad": expedientes_collection.count_documents({
-                    "estado": "Comisión"
-                }),
-                "total": total_expedientes,
-                "color": "bg-purple-500"
-            },
-
-            {
-                "nombre": "Despacho",
-                "cantidad": expedientes_collection.count_documents({
-                    "estado": "Despacho"
-                }),
-                "total": total_expedientes,
-                "color": "bg-yellow-500"
-            }
-        ]
-
-        # =====================================================
-        # ORDEN DEL DIA
-        # =====================================================
-
-        orden_dia = list(
-            temas_collection.find()
-            .sort("_id", -1)
-            .limit(3)
-        )
-
-        for item in orden_dia:
-
-            item["_id"] = str(item["_id"])
-
-            if "tema" not in item:
-                item["tema"] = "Sin tema"
-
-            if "categoria" not in item:
-                item["categoria"] = "General"
-
-            if "estado" not in item:
-                item["estado"] = "Despacho"
-
-        # =====================================================
-        # VOTACIONES
-        # =====================================================
-
-        votaciones_db = list(
-            votaciones_collection.find()
-            .sort("_id", -1)
-            .limit(2)
-        )
-
-        votaciones = []
-
-        for votacion in votaciones_db:
-
-            votaciones.append({
-
-                "_id": str(votacion["_id"]),
-
-                "tema": votacion.get(
-                    "tema",
-                    "Sin tema"
-                ),
-
-                "favor": votacion.get(
-                    "favor",
-                    0
-                ),
-
-                "contra": votacion.get(
-                    "contra",
-                    0
-                ),
-
-                "abstencion": votacion.get(
-                    "abstencion",
-                    0
-                ),
-
-                "total": votacion.get(
-                    "total",
-                    1
-                ),
-
-                "resultado": votacion.get(
-                    "resultado",
-                    "Pendiente"
-                )
-            })
-
-        # =====================================================
-        # NOTIFICACIONES / ALERTAS
-        # =====================================================
-
-        notificaciones_db = list(
-            notificaciones_collection.find()
-            .sort("_id", -1)
-            .limit(3)
-        )
-
+        # Alertas dinamicas reales
         alertas = []
+        aviso_consec = obtener_parametro("faltas_consecutivas_aviso", 2)
+        aviso_alt = obtener_parametro("faltas_alternadas_aviso", 4)
+        lim_consec = obtener_parametro("faltas_consecutivas_baja", 3)
+        lim_alt = obtener_parametro("faltas_alternadas_baja", 5)
 
-        for notif in notificaciones_db:
+        for c in cons_rows:
+            fc = int(c.get("faltasConsecutivas") or 0)
+            fa = int(c.get("faltasAlternas") or 0)
+            nom = f"{c['nombre']} {c['apellido']}".strip()
+            if c["estado"] == "Baja":
+                continue
+            if fc >= lim_consec or fa >= lim_alt:
+                alertas.append({"tipo": "error", "mensaje": f"{nom} alcanzó el límite reglamentario ({fc} consec. / {fa} alt.). Corresponde baja y reemplazo."})
+            elif fc >= aviso_consec or fa >= aviso_alt:
+                alertas.append({"tipo": "warning", "mensaje": f"{nom} está próximo al límite de inasistencias ({fc}/{lim_consec} consec., {fa}/{lim_alt} alt.)."})
 
-            alertas.append({
+        ord_anio = query(
+            "SELECT COUNT(*) AS c FROM reunion WHERE tipo = 'Consejo' AND subtipo = 'Ordinaria' AND COALESCE(anioLectivo, YEAR(fecha)) = %s",
+            (anio,),
+            one=True,
+        )["c"]
+        lim_ord = obtener_parametro("limite_reuniones_ordinarias_anio", 8)
+        if ord_anio >= lim_ord:
+            alertas.append({"tipo": "warning", "mensaje": f"Se alcanzó el límite de {lim_ord} reuniones ordinarias en {anio} ({ord_anio} registradas)."})
 
-                "mensaje": notif.get(
-                    "contenido",
-                    "Sin contenido"
-                )
-            })
-
-        # =====================================================
-        # RESPUESTA FINAL
-        # =====================================================
+        if actas_borrador > 0:
+            alertas.append({"tipo": "info", "mensaje": f"Hay {actas_borrador} acta(s) en estado Borrador pendiente(s) de aprobación."})
 
         return jsonify({
-
-            "expedientesActivos": expedientes_activos,
-
-            "expedientesSemana": expedientes_semana,
-
-            "proximaReunion": {
-                "fecha": fecha_reunion,
-                "realizadas":
-                    reuniones_collection.count_documents({})
+            "metricas": {
+                "expedientesTotales": tot_exp,
+                "expedientesSemana": exp_semana,
+                "consejerosActivos": cons_activos,
+                "consejerosLicencia": cons_licencia,
+                "consejerosBaja": cons_baja,
+                "actasTotales": actas_total,
+                "actasBorrador": actas_borrador,
+                "disposicionesTotales": disp_total,
+                "reunionesOrdinariasAnio": ord_anio,
+                "limiteOrdinariasAnio": lim_ord,
             },
-
-            "consejerosActivos": consejeros_activos,
-
-            "consejerosLicencia": consejeros_licencia,
-
-            "actasPendientes": actas_pendientes,
-
-            "expedientesRecientes": expedientes_recientes,
-
-            "estadosExpedientes": estadosExpedientes,
-
-            "ordenDia": orden_dia,
-
-            "votaciones": votaciones,
-
-            "alertas": alertas
-        })
-
+            "proximaReunion": proxima_reunion,
+            "ultimosExpedientes": ultimos_exp,
+            "estadosExpedientes": estados_exp,
+            "ordenDia": ultimos_temas,
+            "ultimasNotificaciones": ultimas_notif,
+            "alertas": alertas,
+        }), 200
     except Exception as e:
-
-        print("ERROR DASHBOARD:")
-        print(str(e))
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+        return jsonify({"error": f"Error en dashboard: {str(e)}"}), 500

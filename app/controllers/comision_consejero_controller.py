@@ -1,377 +1,104 @@
-from flask import request, jsonify
-from bson import ObjectId
-
-from app.models.comision_consejero_model import (
-    comision_consejeros_collection
-)
-
-from app.models.comision_model import (
-    comisiones_collection
-)
-
-from app.models.consejero_model import (
-    consejeros_collection
-)
+from flask import jsonify, request
+from app.config.db import execute, query
+from app.services.audit_service import registrar_auditoria
+from app.services.auth_service import roles_required, token_required
 
 
-# ==========================================
-# CONVERTIR OBJECTID A STRING
-# ==========================================
-def convertir_objectid(documento):
-
-    # LISTA
-    if isinstance(documento, list):
-
-        return [
-            convertir_objectid(item)
-            for item in documento
-        ]
-
-    # DICCIONARIO
-    elif isinstance(documento, dict):
-
-        nuevo_documento = {}
-
-        for key, value in documento.items():
-
-            # OBJECTID
-            if isinstance(value, ObjectId):
-
-                nuevo_documento[key] = str(value)
-
-            # DICCIONARIO
-            elif isinstance(value, dict):
-
-                nuevo_documento[key] = convertir_objectid(value)
-
-            # LISTA
-            elif isinstance(value, list):
-
-                nuevo_documento[key] = convertir_objectid(value)
-
-            # OTROS
-            else:
-
-                nuevo_documento[key] = value
-
-        return nuevo_documento
-
-    return documento
-
-
-# ==========================================
-# CREAR
-# ==========================================
+@roles_required("administrador", "director", "secretaria")
 def crear_comision_consejero():
-
     try:
+        data = request.get_json(silent=True) or {}
+        id_com = data.get("ID_Comision")
+        id_cons = data.get("ID_Consejero")
+        es_oyente = 1 if data.get("esOyente") else 0
+        presente = 1 if data.get("presente", True) else 0
 
-        datos = request.json
+        if not id_com or not id_cons:
+            return jsonify({"error": "ID_Comision e ID_Consejero son obligatorios."}), 400
+        if not query("SELECT 1 FROM comision WHERE ID_Comision = %s", (id_com,), one=True):
+            return jsonify({"error": "Comisión no encontrada"}), 404
+        if not query("SELECT 1 FROM consejero WHERE ID_Consejero = %s", (id_cons,), one=True):
+            return jsonify({"error": "Consejero no encontrado"}), 404
 
-        # ==========================================
-        # VALIDAR CAMPOS
-        # ==========================================
-        campos = [
-            "idComision",
-            "idConsejero",
-            "esOyente",
-            "presente"
-        ]
-
-        for campo in campos:
-
-            if campo not in datos:
-
-                return jsonify({
-                    "error": f"Falta el campo {campo}"
-                }), 400
-
-        # ==========================================
-        # VALIDAR COMISION
-        # ==========================================
-        comision = comisiones_collection.find_one({
-            "_id": ObjectId(datos["idComision"])
-        })
-
-        if not comision:
-
-            return jsonify({
-                "error": "Comision no encontrada"
-            }), 404
-
-        # ==========================================
-        # VALIDAR CONSEJERO
-        # ==========================================
-        consejero = consejeros_collection.find_one({
-            "_id": ObjectId(datos["idConsejero"])
-        })
-
-        if not consejero:
-
-            return jsonify({
-                "error": "Consejero no encontrado"
-            }), 404
-
-        # ==========================================
-        # CREAR RELACION
-        # ==========================================
-        nueva_relacion = {
-
-            "idComision": datos["idComision"],
-
-            "idConsejero": datos["idConsejero"],
-
-            "esOyente": datos["esOyente"],
-
-            "presente": datos["presente"]
-        }
-
-        resultado = comision_consejeros_collection.insert_one(
-            nueva_relacion
+        dup = query(
+            "SELECT ID_ComisionConsejero FROM comisionconsejero WHERE ID_Comision = %s AND ID_Consejero = %s",
+            (id_com, id_cons),
+            one=True,
         )
-
-        return jsonify({
-            "mensaje": "Relacion creada correctamente",
-            "id": str(resultado.inserted_id)
-        }), 201
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
-
-
-# ==========================================
-# OBTENER TODAS
-# ==========================================
-def obtener_comision_consejeros():
-
-    try:
-
-        lista = []
-
-        for relacion in comision_consejeros_collection.find():
-
-            relacion = convertir_objectid(
-                relacion
+        if dup:
+            execute(
+                "UPDATE comisionconsejero SET esOyente = %s, presente = %s WHERE ID_ComisionConsejero = %s",
+                (es_oyente, presente, dup["ID_ComisionConsejero"]),
             )
+            return jsonify({"mensaje": "Participación actualizada", "ID_ComisionConsejero": dup["ID_ComisionConsejero"]}), 200
 
-            # ==========================================
-            # RELACION COMISION
-            # ==========================================
-            comision = None
-
-            if "idComision" in relacion:
-
-                comision = comisiones_collection.find_one({
-                    "_id": ObjectId(
-                        relacion["idComision"]
-                    )
-                })
-
-                if comision:
-
-                    comision = convertir_objectid(
-                        comision
-                    )
-
-            # ==========================================
-            # RELACION CONSEJERO
-            # ==========================================
-            consejero = None
-
-            if "idConsejero" in relacion:
-
-                consejero = consejeros_collection.find_one({
-                    "_id": ObjectId(
-                        relacion["idConsejero"]
-                    )
-                })
-
-                if consejero:
-
-                    consejero = convertir_objectid(
-                        consejero
-                    )
-
-            # ==========================================
-            # AGREGAR RELACIONES
-            # ==========================================
-            relacion["comision"] = comision
-
-            relacion["consejero"] = consejero
-
-            lista.append(relacion)
-
-        return jsonify(lista), 200
-
+        ccid = execute(
+            "INSERT INTO comisionconsejero (ID_Comision, ID_Consejero, esOyente, presente) VALUES (%s, %s, %s, %s)",
+            (id_com, id_cons, es_oyente, presente),
+        )
+        registrar_auditoria("ASIGNAR_CONSEJERO_COMISION", "comisionconsejero", ccid, {"ID_Comision": id_com, "ID_Consejero": id_cons, "esOyente": bool(es_oyente)})
+        return jsonify({"mensaje": "Consejero/oyente agregado a la comisión", "ID_ComisionConsejero": ccid}), 201
     except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+        return jsonify({"error": f"Error al asignar consejero a comisión: {str(e)}"}), 500
 
 
-# ==========================================
-# OBTENER POR ID
-# ==========================================
+@token_required
+def obtener_comision_consejeros():
+    try:
+        id_com = request.args.get("ID_Comision")
+        sql = """
+            SELECT cc.*, c.ID_Usuario, u.nombre, u.apellido, u.claustro, u.tipo, com.nombre AS comision_nombre
+            FROM comisionconsejero cc
+            JOIN consejero c ON c.ID_Consejero = cc.ID_Consejero
+            JOIN usuario u ON u.ID_Usuario = c.ID_Usuario
+            JOIN comision com ON com.ID_Comision = cc.ID_Comision
+            WHERE 1=1
+        """
+        params = []
+        if id_com:
+            sql += " AND cc.ID_Comision = %s"
+            params.append(id_com)
+        sql += " ORDER BY cc.ID_ComisionConsejero DESC"
+        rows = query(sql, tuple(params))
+        for r in rows:
+            r["esOyente"] = bool(r.get("esOyente"))
+            r["presente"] = bool(r.get("presente"))
+        return jsonify(rows), 200
+    except Exception as e:
+        return jsonify({"error": f"Error al listar comision-consejeros: {str(e)}"}), 500
+
+
+@token_required
 def obtener_comision_consejero_por_id(id):
-
-    try:
-
-        relacion = comision_consejeros_collection.find_one({
-            "_id": ObjectId(id)
-        })
-
-        if not relacion:
-
-            return jsonify({
-                "error": "Relacion no encontrada"
-            }), 404
-
-        relacion = convertir_objectid(
-            relacion
-        )
-
-        # ==========================================
-        # RELACION COMISION
-        # ==========================================
-        comision = None
-
-        if "idComision" in relacion:
-
-            comision = comisiones_collection.find_one({
-                "_id": ObjectId(
-                    relacion["idComision"]
-                )
-            })
-
-            if comision:
-
-                comision = convertir_objectid(
-                    comision
-                )
-
-        # ==========================================
-        # RELACION CONSEJERO
-        # ==========================================
-        consejero = None
-
-        if "idConsejero" in relacion:
-
-            consejero = consejeros_collection.find_one({
-                "_id": ObjectId(
-                    relacion["idConsejero"]
-                )
-            })
-
-            if consejero:
-
-                consejero = convertir_objectid(
-                    consejero
-                )
-
-        # ==========================================
-        # AGREGAR RELACIONES
-        # ==========================================
-        relacion["comision"] = comision
-
-        relacion["consejero"] = consejero
-
-        return jsonify(relacion), 200
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+    row = query("SELECT * FROM comisionconsejero WHERE ID_ComisionConsejero = %s", (id,), one=True)
+    if not row:
+        return jsonify({"error": "Registro no encontrado"}), 404
+    row["esOyente"] = bool(row.get("esOyente"))
+    row["presente"] = bool(row.get("presente"))
+    return jsonify(row), 200
 
 
-# ==========================================
-# ACTUALIZAR
-# ==========================================
+@roles_required("administrador", "director", "secretaria")
 def actualizar_comision_consejero(id):
-
-    try:
-
-        datos = request.json
-
-        # ==========================================
-        # VALIDAR COMISION
-        # ==========================================
-        if "idComision" in datos:
-
-            comision = comisiones_collection.find_one({
-                "_id": ObjectId(datos["idComision"])
-            })
-
-            if not comision:
-
-                return jsonify({
-                    "error": "Comision no encontrada"
-                }), 404
-
-        # ==========================================
-        # VALIDAR CONSEJERO
-        # ==========================================
-        if "idConsejero" in datos:
-
-            consejero = consejeros_collection.find_one({
-                "_id": ObjectId(datos["idConsejero"])
-            })
-
-            if not consejero:
-
-                return jsonify({
-                    "error": "Consejero no encontrado"
-                }), 404
-
-        resultado = comision_consejeros_collection.update_one(
-            {"_id": ObjectId(id)},
-            {"$set": datos}
-        )
-
-        if resultado.matched_count == 0:
-
-            return jsonify({
-                "error": "Relacion no encontrada"
-            }), 404
-
-        return jsonify({
-            "mensaje": "Relacion actualizada correctamente"
-        }), 200
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+    existente = query("SELECT * FROM comisionconsejero WHERE ID_ComisionConsejero = %s", (id,), one=True)
+    if not existente:
+        return jsonify({"error": "Registro no encontrado"}), 404
+    data = request.get_json(silent=True) or {}
+    es_oyente = 1 if data.get("esOyente", existente["esOyente"]) else 0
+    presente = 1 if data.get("presente", existente["presente"]) else 0
+    execute(
+        "UPDATE comisionconsejero SET esOyente = %s, presente = %s WHERE ID_ComisionConsejero = %s",
+        (es_oyente, presente, id),
+    )
+    registrar_auditoria("ACTUALIZAR_COMISION_CONSEJERO", "comisionconsejero", id, {"esOyente": bool(es_oyente), "presente": bool(presente)})
+    return obtener_comision_consejero_por_id(id)
 
 
-# ==========================================
-# ELIMINAR
-# ==========================================
+@roles_required("administrador", "director", "secretaria")
 def eliminar_comision_consejero(id):
-
-    try:
-
-        resultado = comision_consejeros_collection.delete_one({
-            "_id": ObjectId(id)
-        })
-
-        if resultado.deleted_count == 0:
-
-            return jsonify({
-                "error": "Relacion no encontrada"
-            }), 404
-
-        return jsonify({
-            "mensaje": "Relacion eliminada correctamente"
-        }), 200
-
-    except Exception as e:
-
-        return jsonify({
-            "error": str(e)
-        }), 500
+    existente = query("SELECT * FROM comisionconsejero WHERE ID_ComisionConsejero = %s", (id,), one=True)
+    if not existente:
+        return jsonify({"error": "Registro no encontrado"}), 404
+    execute("DELETE FROM comisionconsejero WHERE ID_ComisionConsejero = %s", (id,))
+    registrar_auditoria("ELIMINAR_COMISION_CONSEJERO", "comisionconsejero", id, "Quitado de comisión")
+    return jsonify({"mensaje": "Participante quitado de la comisión"}), 200

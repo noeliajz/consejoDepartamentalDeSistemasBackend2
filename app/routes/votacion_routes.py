@@ -1,56 +1,20 @@
 from flask import Blueprint
-
-from app.controllers.votacion_controller import *
-
-votacion_bp = Blueprint(
-    "votacion_bp",
-    __name__
+from app.controllers.votacion_controller import (
+    actualizar_votacion,
+    cerrar_votacion_tema,
+    crear_votacion,
+    eliminar_votacion,
+    obtener_resultados_por_tema,
+    obtener_votacion_por_id,
+    obtener_votaciones,
 )
 
-# =====================================================
-# RUTAS
-# =====================================================
+votacion_bp = Blueprint("votacion_bp", __name__)
 
-@votacion_bp.route(
-    "/votaciones",
-    methods=["GET"]
-)
-def get_votaciones():
-
-    return obtener_votaciones()
-
-
-@votacion_bp.route(
-    "/votaciones/<id>",
-    methods=["GET"]
-)
-def get_votacion(id):
-
-    return obtener_votacion(id)
-
-
-@votacion_bp.route(
-    "/votaciones",
-    methods=["POST"]
-)
-def post_votacion():
-
-    return crear_votacion()
-
-
-@votacion_bp.route(
-    "/votaciones/<id>",
-    methods=["PUT"]
-)
-def put_votacion(id):
-
-    return editar_votacion(id)
-
-
-@votacion_bp.route(
-    "/votaciones/<id>",
-    methods=["DELETE"]
-)
-def delete_votacion(id):
-
-    return eliminar_votacion(id)
+votacion_bp.route("/votaciones", methods=["POST"])(crear_votacion)
+votacion_bp.route("/votaciones", methods=["GET"])(obtener_votaciones)
+votacion_bp.route("/votaciones/<int:id>", methods=["GET"])(obtener_votacion_por_id)
+votacion_bp.route("/votaciones/<int:id>", methods=["PUT"])(actualizar_votacion)
+votacion_bp.route("/votaciones/<int:id>", methods=["DELETE"])(eliminar_votacion)
+votacion_bp.route("/votaciones/resultado-tema/<int:id_tema>", methods=["GET"])(obtener_resultados_por_tema)
+votacion_bp.route("/votaciones/cerrar/<int:id_tema>", methods=["POST"])(cerrar_votacion_tema)
