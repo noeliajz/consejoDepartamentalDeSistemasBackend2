@@ -35,7 +35,10 @@ from app.routes.votacion_routes import votacion_bp
 def create_app():
     app = Flask(__name__)
 
-    origins_raw = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+    origins_raw = os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,https://consejo-departamental-utn.netlify.app",
+    )
     origins = [o.strip() for o in origins_raw.split(",") if o.strip()]
     CORS(app, resources={r"/api/*": {"origins": origins}}, supports_credentials=True)
 
