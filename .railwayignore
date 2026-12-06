@@ -1,0 +1,9 @@
+.env
+.git
+__pycache__/
+*.pyc
+token.pickle
+credentials.json
+database/dump_produccion.sql
+tests/
+uploads/

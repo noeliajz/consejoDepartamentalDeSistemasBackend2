@@ -1,203 +1,150 @@
-from flask import request, jsonify
-from app.config.db import query, execute
+from datetime import date
+from flask import g, jsonify, request
+from app.config.db import execute, query
+from app.services.audit_service import registrar_auditoria
+from app.services.auth_service import roles_required, token_required
+from app.services.consejo_rules_service import (
+    consejero_en_licencia,
+    recalcular_asistencia_y_bajas,
+)
 
-# =========================
-# CREAR
-# =========================
+
+def _actualizar_quorum_reunion(id_reunion: int):
+    cnt = query(
+        "SELECT COUNT(*) AS total FROM asistencia WHERE ID_Reunion = %s AND estado = 'presente'",
+        (id_reunion,),
+        one=True,
+    )
+    execute(
+        "UPDATE reunion SET quorumPresente = %s WHERE ID_Reunion = %s",
+        (int((cnt or {}).get("total") or 0), id_reunion),
+    )
+
+
+@roles_required("administrador", "director", "secretaria")
 def crear_asistencia():
     try:
-        datos = request.json
+        data = request.get_json(silent=True) or {}
+        id_reunion = data.get("ID_Reunion")
+        id_consejero = data.get("ID_Consejero")
+        estado = (data.get("estado") or "presente").strip().lower()
+        if estado not in ("presente", "ausente"):
+            return jsonify({"error": "Estado inválido. Use 'presente' o 'ausente'."}), 400
+        if not id_reunion or not id_consejero:
+            return jsonify({"error": "ID_Reunion e ID_Consejero son obligatorios."}), 400
 
-        id_consejero = datos.get("ID_Consejero") or datos.get("consejero_id")
-        id_reunion = datos.get("ID_Reunion") or datos.get("reunion_id")
-        estado = datos.get("estado")
-        fecha = datos.get("fecha")
-
-        if not id_consejero or not id_reunion or not estado or not fecha:
-            return jsonify({
-                "error": "Faltan campos obligatorios (ID_Consejero, ID_Reunion, estado, fecha)"
-            }), 400
-
-        # Validar existencia de Consejero
-        consejero = query(
-            "SELECT * FROM consejero WHERE ID_Consejero = %s",
-            (id_consejero,),
-            one=True
-        )
-        if not consejero:
-            return jsonify({"error": "Consejero no encontrado"}), 404
-
-        # Validar existencia de Reunión
-        reunion = query(
-            "SELECT * FROM reunion WHERE ID_Reunion = %s",
-            (id_reunion,),
-            one=True
-        )
+        reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (id_reunion,), one=True)
         if not reunion:
             return jsonify({"error": "Reunión no encontrada"}), 404
+        if reunion.get("estado") == "Cerrada":
+            return jsonify({"error": "La reunión está cerrada; no puede modificarse la asistencia."}), 409
 
-        sql = """
-            INSERT INTO asistencia (ID_Consejero, ID_Reunion, estado, fecha)
-            VALUES (%s, %s, %s, %s)
-        """
-        id_insertado = execute(sql, (id_consejero, id_reunion, estado, fecha))
+        fecha_asist = data.get("fecha") or str(reunion.get("fecha") or date.today().isoformat())
+        en_lic = consejero_en_licencia(int(id_consejero), date.fromisoformat(str(fecha_asist)[:10]))
 
+        ya = query(
+            "SELECT ID_Asistencia FROM asistencia WHERE ID_Reunion = %s AND ID_Consejero = %s",
+            (id_reunion, id_consejero),
+            one=True,
+        )
+        if ya:
+            execute("UPDATE asistencia SET estado = %s, fecha = %s WHERE ID_Asistencia = %s", (estado, fecha_asist, ya["ID_Asistencia"]))
+            aid = ya["ID_Asistencia"]
+        else:
+            aid = execute(
+                "INSERT INTO asistencia (ID_Consejero, ID_Reunion, estado, fecha) VALUES (%s, %s, %s, %s)",
+                (id_consejero, id_reunion, estado, fecha_asist),
+            )
+
+        _actualizar_quorum_reunion(int(id_reunion))
+        anio = reunion.get("anioLectivo") or int(str(fecha_asist)[:4])
+        novedad = recalcular_asistencia_y_bajas(int(id_consejero), anio=anio, usuario_actor=g.current_user)
+        registrar_auditoria("REGISTRAR_ASISTENCIA", "asistencia", aid, {"ID_Reunion": id_reunion, "ID_Consejero": id_consejero, "estado": estado, "enLicencia": en_lic})
         return jsonify({
-            "mensaje": "Asistencia creada correctamente",
-            "id": id_insertado
+            "mensaje": "Asistencia registrada correctamente",
+            "ID_Asistencia": aid,
+            "justificadaPorLicencia": en_lic and estado == "ausente",
+            "evaluacion_faltas": novedad,
         }), 201
-
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Error al registrar asistencia: {str(e)}"}), 500
 
 
-# =========================
-# OBTENER TODAS
-# =========================
+@token_required
 def obtener_asistencias():
     try:
+        id_reunion = request.args.get("ID_Reunion")
+        id_consejero = request.args.get("ID_Consejero")
         sql = """
-            SELECT 
-                a.ID_Asistencia,
-                a.ID_Consejero,
-                a.ID_Reunion,
-                a.estado,
-                a.fecha,
-                r.tipo AS reunion_tipo,
-                r.fecha AS reunion_fecha,
-                r.lugar AS reunion_lugar
+            SELECT a.*, u.ID_Usuario, u.nombre, u.apellido, u.claustro, u.tipo,
+                   r.fecha AS reunion_fecha, r.tipo AS reunion_tipo, r.subtipo AS reunion_subtipo
             FROM asistencia a
-            LEFT JOIN reunion r ON a.ID_Reunion = r.ID_Reunion
+            JOIN consejero c ON c.ID_Consejero = a.ID_Consejero
+            JOIN usuario u ON u.ID_Usuario = c.ID_Usuario
+            LEFT JOIN reunion r ON r.ID_Reunion = a.ID_Reunion
+            WHERE 1=1
         """
-        rows = query(sql)
-
-        asistencias = []
-        for row in rows:
-            item = {
-                "ID_Asistencia": row["ID_Asistencia"],
-                "ID_Consejero": row["ID_Consejero"],
-                "ID_Reunion": row["ID_Reunion"],
-                "estado": row["estado"],
-                "fecha": str(row["fecha"]) if row["fecha"] else None,
-                "reunion": {
-                    "ID_Reunion": row["ID_Reunion"],
-                    "tipo": row["reunion_tipo"],
-                    "fecha": str(row["reunion_fecha"]) if row["reunion_fecha"] else None,
-                    "lugar": row["reunion_lugar"]
-                } if row["ID_Reunion"] else None
-            }
-            asistencias.append(item)
-
-        return jsonify(asistencias), 200
-
+        params = []
+        if id_reunion:
+            sql += " AND a.ID_Reunion = %s"
+            params.append(id_reunion)
+        if id_consejero:
+            sql += " AND a.ID_Consejero = %s"
+            params.append(id_consejero)
+        sql += " ORDER BY a.fecha DESC, a.ID_Asistencia DESC"
+        rows = query(sql, tuple(params))
+        for r in rows:
+            if r.get("fecha"):
+                r["fecha"] = str(r["fecha"])
+            if r.get("reunion_fecha"):
+                r["reunion_fecha"] = str(r["reunion_fecha"])
+        return jsonify(rows), 200
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Error al obtener asistencias: {str(e)}"}), 500
 
 
-# =========================
-# OBTENER POR ID
-# =========================
+@token_required
 def obtener_asistencia_por_id(id):
-    try:
-        sql = """
-            SELECT 
-                a.ID_Asistencia,
-                a.ID_Consejero,
-                a.ID_Reunion,
-                a.estado,
-                a.fecha,
-                r.tipo AS reunion_tipo,
-                r.fecha AS reunion_fecha,
-                r.lugar AS reunion_lugar
-            FROM asistencia a
-            LEFT JOIN reunion r ON a.ID_Reunion = r.ID_Reunion
-            WHERE a.ID_Asistencia = %s
-        """
-        row = query(sql, (id,), one=True)
-
-        if not row:
-            return jsonify({"error": "Asistencia no encontrada"}), 404
-
-        asistencia = {
-            "ID_Asistencia": row["ID_Asistencia"],
-            "ID_Consejero": row["ID_Consejero"],
-            "ID_Reunion": row["ID_Reunion"],
-            "estado": row["estado"],
-            "fecha": str(row["fecha"]) if row["fecha"] else None,
-            "reunion": {
-                "ID_Reunion": row["ID_Reunion"],
-                "tipo": row["reunion_tipo"],
-                "fecha": str(row["reunion_fecha"]) if row["reunion_fecha"] else None,
-                "lugar": row["reunion_lugar"]
-            } if row["ID_Reunion"] else None
-        }
-
-        return jsonify(asistencia), 200
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    row = query("SELECT * FROM asistencia WHERE ID_Asistencia = %s", (id,), one=True)
+    if not row:
+        return jsonify({"error": "Asistencia no encontrada"}), 404
+    return jsonify(row), 200
 
 
-# =========================
-# ACTUALIZAR
-# =========================
+@roles_required("administrador", "director", "secretaria")
 def actualizar_asistencia(id):
     try:
-        datos = request.json
-
-        asistencia = query(
-            "SELECT * FROM asistencia WHERE ID_Asistencia = %s",
-            (id,),
-            one=True
-        )
-        if not asistencia:
+        existente = query("SELECT * FROM asistencia WHERE ID_Asistencia = %s", (id,), one=True)
+        if not existente:
             return jsonify({"error": "Asistencia no encontrada"}), 404
+        reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (existente["ID_Reunion"],), one=True)
+        if reunion and reunion.get("estado") == "Cerrada":
+            return jsonify({"error": "No se puede modificar asistencia de una sesión cerrada."}), 409
 
-        campos = []
-        params = []
-
-        mapeo = {
-            "ID_Consejero": datos.get("ID_Consejero") or datos.get("consejero_id"),
-            "ID_Reunion": datos.get("ID_Reunion") or datos.get("reunion_id"),
-            "estado": datos.get("estado"),
-            "fecha": datos.get("fecha")
-        }
-
-        for clave, valor in mapeo.items():
-            if valor is not None:
-                campos.append(f"{clave} = %s")
-                params.append(valor)
-
-        if not campos:
-            return jsonify({"error": "No hay datos para actualizar"}), 400
-
-        params.append(id)
-        sql = f"UPDATE asistencia SET {', '.join(campos)} WHERE ID_Asistencia = %s"
-
-        execute(sql, params)
-
-        return jsonify({"mensaje": "Asistencia actualizada correctamente"}), 200
-
+        data = request.get_json(silent=True) or {}
+        estado = (data.get("estado") or existente["estado"]).strip().lower()
+        if estado not in ("presente", "ausente"):
+            return jsonify({"error": "Estado inválido"}), 400
+        execute("UPDATE asistencia SET estado = %s WHERE ID_Asistencia = %s", (estado, id))
+        _actualizar_quorum_reunion(existente["ID_Reunion"])
+        anio = (reunion or {}).get("anioLectivo") or date.today().year
+        novedad = recalcular_asistencia_y_bajas(existente["ID_Consejero"], anio=anio, usuario_actor=g.current_user)
+        registrar_auditoria("ACTUALIZAR_ASISTENCIA", "asistencia", id, {"estado": estado})
+        return jsonify({"mensaje": "Asistencia actualizada", "evaluacion_faltas": novedad}), 200
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Error al actualizar asistencia: {str(e)}"}), 500
 
 
-# =========================
-# ELIMINAR
-# =========================
+@roles_required("administrador", "secretaria")
 def eliminar_asistencia(id):
-    try:
-        asistencia = query(
-            "SELECT * FROM asistencia WHERE ID_Asistencia = %s",
-            (id,),
-            one=True
-        )
-        if not asistencia:
-            return jsonify({"error": "Asistencia no encontrada"}), 404
-
-        execute("DELETE FROM asistencia WHERE ID_Asistencia = %s", (id,))
-
-        return jsonify({"mensaje": "Asistencia eliminada correctamente"}), 200
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    existente = query("SELECT * FROM asistencia WHERE ID_Asistencia = %s", (id,), one=True)
+    if not existente:
+        return jsonify({"error": "Asistencia no encontrada"}), 404
+    reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (existente["ID_Reunion"],), one=True)
+    if reunion and reunion.get("estado") == "Cerrada":
+        return jsonify({"error": "No se puede eliminar asistencia de una sesión cerrada."}), 409
+    execute("DELETE FROM asistencia WHERE ID_Asistencia = %s", (id,))
+    _actualizar_quorum_reunion(existente["ID_Reunion"])
+    recalcular_asistencia_y_bajas(existente["ID_Consejero"], anio=(reunion or {}).get("anioLectivo") or date.today().year)
+    registrar_auditoria("ELIMINAR_ASISTENCIA", "asistencia", id, "Eliminada")
+    return jsonify({"mensaje": "Asistencia eliminada"}), 200

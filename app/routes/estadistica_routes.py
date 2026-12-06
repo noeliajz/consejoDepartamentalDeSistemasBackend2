@@ -1,80 +1,22 @@
 from flask import Blueprint
-
 from app.controllers.estadistica_controller import (
-    crear_estadistica,
-    obtener_estadisticas,
-    obtener_estadistica_por_id,
     actualizar_estadistica,
+    crear_estadistica,
+    dashboard_estadisticas,
     eliminar_estadistica,
-    dashboard_estadisticas
+    exportar_reporte_estadisticas,
+    obtener_estadistica_por_id,
+    obtener_estadisticas,
+    subir_reporte_drive,
 )
 
-estadistica_bp = Blueprint(
-    "estadistica_bp",
-    __name__
-)
+estadistica_bp = Blueprint("estadistica_bp", __name__)
 
-# =========================================
-# DASHBOARD
-# =========================================
-@estadistica_bp.route(
-    "/estadisticas/dashboard",
-    methods=["GET"]
-)
-def dashboard():
-    return dashboard_estadisticas()
-
-
-# =========================================
-# CREAR
-# =========================================
-@estadistica_bp.route(
-    "/estadisticas",
-    methods=["POST"]
-)
-def crear():
-    return crear_estadistica()
-
-
-# =========================================
-# OBTENER TODAS
-# =========================================
-@estadistica_bp.route(
-    "/estadisticas",
-    methods=["GET"]
-)
-def obtener_todas():
-    return obtener_estadisticas()
-
-
-# =========================================
-# OBTENER POR ID
-# =========================================
-@estadistica_bp.route(
-    "/estadisticas/<int:id>",
-    methods=["GET"]
-)
-def obtener_por_id(id):
-    return obtener_estadistica_por_id(id)
-
-
-# =========================================
-# ACTUALIZAR
-# =========================================
-@estadistica_bp.route(
-    "/estadisticas/<int:id>",
-    methods=["PUT"]
-)
-def actualizar(id):
-    return actualizar_estadistica(id)
-
-
-# =========================================
-# ELIMINAR
-# =========================================
-@estadistica_bp.route(
-    "/estadisticas/<int:id>",
-    methods=["DELETE"]
-)
-def eliminar(id):
-    return eliminar_estadistica(id)
+estadistica_bp.route("/estadisticas/dashboard", methods=["GET"])(dashboard_estadisticas)
+estadistica_bp.route("/estadisticas/exportar", methods=["GET"])(exportar_reporte_estadisticas)
+estadistica_bp.route("/estadisticas/drive", methods=["POST"])(subir_reporte_drive)
+estadistica_bp.route("/estadisticas", methods=["POST"])(crear_estadistica)
+estadistica_bp.route("/estadisticas", methods=["GET"])(obtener_estadisticas)
+estadistica_bp.route("/estadisticas/<int:id>", methods=["GET"])(obtener_estadistica_por_id)
+estadistica_bp.route("/estadisticas/<int:id>", methods=["PUT"])(actualizar_estadistica)
+estadistica_bp.route("/estadisticas/<int:id>", methods=["DELETE"])(eliminar_estadistica)

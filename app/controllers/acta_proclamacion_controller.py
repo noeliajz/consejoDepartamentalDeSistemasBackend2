@@ -1,196 +1,132 @@
-from flask import request, jsonify
-from app.config.db import query, execute
+from flask import Blueprint, Response, jsonify, request
+from app.config.db import execute, query
+from app.services.audit_service import registrar_auditoria
+from app.services.auth_service import roles_required, token_required
+from app.services.pdf_excel_service import UTNPDF, _safe_text
 
 
-# ==========================================
-# CREAR
-# ==========================================
+@roles_required("administrador", "director", "secretaria")
 def crear_acta_proclamacion():
     try:
-        datos = request.json
+        data = request.get_json(silent=True) or {}
+        id_const = data.get("ID_Constitucion")
+        numero_acta = data.get("numeroActa")
+        fecha = data.get("fecha")
+        informe = data.get("informe") or ""
+        aprobado = 1 if data.get("aprobado") else 0
 
-        campos = ["ID_Constitucion", "numeroActa", "fecha", "informe", "aprobado"]
-        for campo in campos:
-            if campo not in datos:
-                return jsonify({"error": f"Falta el campo {campo}"}), 400
+        if not id_const or not numero_acta or not fecha:
+            return jsonify({"error": "ID_Constitucion, numeroActa y fecha son obligatorios."}), 400
+        if not query("SELECT ID_Constitucion FROM constitucion WHERE ID_Constitucion = %s", (id_const,), one=True):
+            return jsonify({"error": "La constitución indicada no existe."}), 404
 
-        # Validar si existe la Constitución
-        constitucion = query(
-            "SELECT * FROM constitucion WHERE ID_Constitucion = %s",
-            (datos["ID_Constitucion"],),
-            one=True
-        )
-        if not constitucion:
-            return jsonify({"error": "Constitución no encontrada"}), 404
-
-        sql = """
+        aid = execute(
+            """
             INSERT INTO actadeproclamacion (ID_Constitucion, numeroActa, fecha, informe, aprobado)
             VALUES (%s, %s, %s, %s, %s)
-        """
-        params = (
-            datos["ID_Constitucion"],
-            datos["numeroActa"],
-            datos["fecha"],
-            datos["informe"],
-            datos["aprobado"]
+            """,
+            (id_const, numero_acta, fecha, informe, aprobado),
         )
-
-        id_insertado = execute(sql, params)
-
-        return jsonify({
-            "mensaje": "Acta de proclamación creada correctamente",
-            "id": id_insertado
-        }), 201
-
+        registrar_auditoria("CREAR_ACTA_PROCLAMACION", "actadeproclamacion", aid, f"Acta Proclamación {numero_acta}")
+        return jsonify({"mensaje": "Acta de proclamación creada correctamente", "ID_ActaProclamacion": aid}), 201
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Error al crear acta de proclamación: {str(e)}"}), 500
 
 
-# ==========================================
-# OBTENER TODAS
-# ==========================================
+@token_required
 def obtener_actas_proclamacion():
     try:
-        sql = """
-            SELECT 
-                a.ID_ActaProclamacion,
-                a.ID_Constitucion,
-                a.numeroActa,
-                a.fecha,
-                a.informe,
-                a.aprobado,
-                c.fechaInicio AS constitucion_fechaInicio,
-                c.fechaFin AS constitucion_fechaFin,
-                c.descripcion AS constitucion_descripcion
-            FROM actadeproclamacion a
-            LEFT JOIN constitucion c ON a.ID_Constitucion = c.ID_Constitucion
-        """
-        rows = query(sql)
-
-        resultado = []
-        for row in rows:
-            acta = {
-                "ID_ActaProclamacion": row["ID_ActaProclamacion"],
-                "ID_Constitucion": row["ID_Constitucion"],
-                "numeroActa": row["numeroActa"],
-                "fecha": str(row["fecha"]) if row["fecha"] else None,
-                "informe": row["informe"],
-                "aprobado": row["aprobado"],
-                "constitucion": {
-                    "ID_Constitucion": row["ID_Constitucion"],
-                    "fechaInicio": str(row["constitucion_fechaInicio"]) if row["constitucion_fechaInicio"] else None,
-                    "fechaFin": str(row["constitucion_fechaFin"]) if row["constitucion_fechaFin"] else None,
-                    "descripcion": row["constitucion_descripcion"]
-                } if row["ID_Constitucion"] else None
-            }
-            resultado.append(acta)
-
-        return jsonify(resultado), 200
-
+        rows = query(
+            """
+            SELECT ap.*, c.descripcion AS constitucion_descripcion
+            FROM actadeproclamacion ap
+            LEFT JOIN constitucion c ON c.ID_Constitucion = ap.ID_Constitucion
+            ORDER BY ap.fecha DESC, ap.ID_ActaProclamacion DESC
+            """
+        )
+        return jsonify(rows), 200
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Error al obtener actas de proclamación: {str(e)}"}), 500
 
 
-# ==========================================
-# OBTENER POR ID
-# ==========================================
+@token_required
 def obtener_acta_proclamacion_por_id(id):
     try:
-        sql = """
-            SELECT 
-                a.ID_ActaProclamacion,
-                a.ID_Constitucion,
-                a.numeroActa,
-                a.fecha,
-                a.informe,
-                a.aprobado,
-                c.fechaInicio AS constitucion_fechaInicio,
-                c.fechaFin AS constitucion_fechaFin,
-                c.descripcion AS constitucion_descripcion
-            FROM actadeproclamacion a
-            LEFT JOIN constitucion c ON a.ID_Constitucion = c.ID_Constitucion
-            WHERE a.ID_ActaProclamacion = %s
-        """
-        row = query(sql, (id,), one=True)
-
+        row = query("SELECT * FROM actadeproclamacion WHERE ID_ActaProclamacion = %s", (id,), one=True)
         if not row:
             return jsonify({"error": "Acta de proclamación no encontrada"}), 404
-
-        acta = {
-            "ID_ActaProclamacion": row["ID_ActaProclamacion"],
-            "ID_Constitucion": row["ID_Constitucion"],
-            "numeroActa": row["numeroActa"],
-            "fecha": str(row["fecha"]) if row["fecha"] else None,
-            "informe": row["informe"],
-            "aprobado": row["aprobado"],
-            "constitucion": {
-                "ID_Constitucion": row["ID_Constitucion"],
-                "fechaInicio": str(row["constitucion_fechaInicio"]) if row["constitucion_fechaInicio"] else None,
-                "fechaFin": str(row["constitucion_fechaFin"]) if row["constitucion_fechaFin"] else None,
-                "descripcion": row["constitucion_descripcion"]
-            } if row["ID_Constitucion"] else None
-        }
-
-        return jsonify(acta), 200
-
+        return jsonify(row), 200
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Error al obtener acta de proclamación: {str(e)}"}), 500
 
 
-# ==========================================
-# ACTUALIZAR
-# ==========================================
+@roles_required("administrador", "director", "secretaria")
 def actualizar_acta_proclamacion(id):
     try:
-        datos = request.json
-
-        if "ID_Constitucion" in datos:
-            constitucion = query(
-                "SELECT * FROM constitucion WHERE ID_Constitucion = %s",
-                (datos["ID_Constitucion"],),
-                one=True
-            )
-            if not constitucion:
-                return jsonify({"error": "Constitución no encontrada"}), 404
-
-        campos = []
-        params = []
-
-        for clave in ["ID_Constitucion", "numeroActa", "fecha", "informe", "aprobado"]:
-            if clave in datos:
-                campos.append(f"{clave} = %s")
-                params.append(datos[clave])
-
-        if not campos:
-            return jsonify({"error": "No hay datos para actualizar"}), 400
-
-        params.append(id)
-        sql = f"UPDATE actadeproclamacion SET {', '.join(campos)} WHERE ID_ActaProclamacion = %s"
-
-        execute(sql, params)
-
-        return jsonify({"mensaje": "Acta de proclamación actualizada correctamente"}), 200
-
+        existente = query("SELECT * FROM actadeproclamacion WHERE ID_ActaProclamacion = %s", (id,), one=True)
+        if not existente:
+            return jsonify({"error": "Acta de proclamación no encontrada"}), 404
+        data = request.get_json(silent=True) or {}
+        execute(
+            """
+            UPDATE actadeproclamacion
+            SET ID_Constitucion = %s, numeroActa = %s, fecha = %s, informe = %s, aprobado = %s
+            WHERE ID_ActaProclamacion = %s
+            """,
+            (
+                data.get("ID_Constitucion", existente["ID_Constitucion"]),
+                data.get("numeroActa", existente["numeroActa"]),
+                data.get("fecha", existente["fecha"]),
+                data.get("informe", existente["informe"]),
+                1 if data.get("aprobado", existente["aprobado"]) else 0,
+                id,
+            ),
+        )
+        registrar_auditoria("ACTUALIZAR_ACTA_PROCLAMACION", "actadeproclamacion", id, data)
+        return obtener_acta_proclamacion_por_id(id)
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Error al actualizar acta de proclamación: {str(e)}"}), 500
 
 
-# ==========================================
-# ELIMINAR
-# ==========================================
+@roles_required("administrador", "secretaria")
 def eliminar_acta_proclamacion(id):
     try:
-        acta = query(
-            "SELECT * FROM actadeproclamacion WHERE ID_ActaProclamacion = %s",
-            (id,),
-            one=True
-        )
-        if not acta:
+        existente = query("SELECT * FROM actadeproclamacion WHERE ID_ActaProclamacion = %s", (id,), one=True)
+        if not existente:
             return jsonify({"error": "Acta de proclamación no encontrada"}), 404
-
         execute("DELETE FROM actadeproclamacion WHERE ID_ActaProclamacion = %s", (id,))
-
-        return jsonify({"mensaje": "Acta de proclamación eliminada correctamente"}), 200
-
+        registrar_auditoria("ELIMINAR_ACTA_PROCLAMACION", "actadeproclamacion", id, "Eliminada")
+        return jsonify({"mensaje": "Acta de proclamación eliminada"}), 200
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Error al eliminar acta de proclamación: {str(e)}"}), 500
+
+
+@token_required
+def descargar_pdf_proclamacion(id):
+    row = query(
+        """
+        SELECT ap.*, c.descripcion AS constitucion_descripcion
+        FROM actadeproclamacion ap
+        LEFT JOIN constitucion c ON c.ID_Constitucion = ap.ID_Constitucion
+        WHERE ap.ID_ActaProclamacion = %s
+        """,
+        (id,),
+        one=True,
+    )
+    if not row:
+        return jsonify({"error": "Acta de proclamación no encontrada"}), 404
+    pdf = UTNPDF(f"Acta de Proclamación N° {row['numeroActa']}")
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.cell(0, 8, _safe_text(f"ACTA DE PROCLAMACIÓN N° {row['numeroActa']}"), ln=True)
+    pdf.set_font("Helvetica", "", 10)
+    pdf.cell(0, 6, _safe_text(f"Fecha: {row['fecha']} | Aprobada: {'Sí' if row['aprobado'] else 'No'}"), ln=True)
+    pdf.cell(0, 6, _safe_text(f"Constitución: {row.get('constitucion_descripcion') or row['ID_Constitucion']}"), ln=True)
+    pdf.ln(4)
+    pdf.multi_cell(0, 6, _safe_text(row.get("informe") or "Sin informe."))
+    pdf_bytes = bytes(pdf.output())
+    return Response(
+        pdf_bytes,
+        mimetype="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=acta_proclamacion_{row['numeroActa']}.pdf"},
+    )

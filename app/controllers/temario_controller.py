@@ -1,184 +1,93 @@
-from flask import request, jsonify
-from app.config.db import query, execute
+from datetime import date
+from flask import jsonify, request
+from app.config.db import execute, query
+from app.services.audit_service import registrar_auditoria
+from app.services.auth_service import roles_required, token_required
 
-# ==========================================
-# CREAR
-# ==========================================
+
+def _reunion_bloqueada_odd(id_temario: int) -> bool:
+    if not id_temario:
+        return False
+    tp = query(
+        """
+        SELECT r.estado FROM temarioprovisorio tp
+        JOIN reunion r ON r.ID_Reunion = tp.ID_Reunion
+        WHERE tp.ID_TemarioProvisorio = %s
+        """,
+        (id_temario,),
+        one=True,
+    )
+    return bool(tp and tp.get("estado") in ("En Curso", "Cerrada"))
+
+
+@roles_required("administrador", "director", "secretaria")
 def crear_temario():
     try:
-        datos = request.json
-
-        id_reunion = datos.get("ID_Reunion") or datos.get("idReunion")
-        estado = datos.get("estado")
-        fecha_creacion = datos.get("fechaCreacion")
-        descripcion = datos.get("descripcion")
-
+        data = request.get_json(silent=True) or {}
+        id_reunion = data.get("ID_Reunion")
         if not id_reunion:
-            return jsonify({"error": "Falta el campo obligatorio ID_Reunion"}), 400
-
-        # Validar existencia de Reunión
-        reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (id_reunion,), one=True)
-        if not reunion:
-            return jsonify({"error": "Reunión no encontrada"}), 404
-
-        sql = """
-            INSERT INTO temarioprovisorio (ID_Reunion, estado, fechaCreacion, descripcion)
-            VALUES (%s, %s, %s, %s)
-        """
-        params = (id_reunion, estado, fecha_creacion, descripcion)
-
-        id_insertado = execute(sql, params)
-
-        return jsonify({
-            "mensaje": "Temario creado correctamente",
-            "id": id_insertado
-        }), 201
-
+            return jsonify({"error": "ID_Reunion es obligatorio"}), 400
+        tid = execute(
+            "INSERT INTO temarioprovisorio (ID_Reunion, estado, fechaCreacion, descripcion) VALUES (%s, %s, %s, %s)",
+            (
+                id_reunion,
+                data.get("estado") or "Provisorio",
+                data.get("fechaCreacion") or date.today().isoformat(),
+                data.get("descripcion") or "",
+            ),
+        )
+        registrar_auditoria("CREAR_TEMARIO", "temarioprovisorio", tid, {"ID_Reunion": id_reunion})
+        return jsonify({"mensaje": "Temario creado", "ID_TemarioProvisorio": tid}), 201
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": f"Error al crear temario: {str(e)}"}), 500
 
 
-# ==========================================
-# OBTENER TODOS
-# ==========================================
+@token_required
 def obtener_temarios():
-    try:
-        sql = """
-            SELECT 
-                tp.ID_TemarioProvisorio,
-                tp.ID_Reunion,
-                tp.estado,
-                tp.fechaCreacion,
-                tp.descripcion,
-                r.tipo AS reunion_tipo,
-                r.fecha AS reunion_fecha
-            FROM temarioprovisorio tp
-            LEFT JOIN reunion r ON tp.ID_Reunion = r.ID_Reunion
+    rows = query(
         """
-        rows = query(sql)
-
-        temarios = []
-        for row in rows:
-            item = {
-                "ID_TemarioProvisorio": row["ID_TemarioProvisorio"],
-                "ID_Reunion": row["ID_Reunion"],
-                "estado": row["estado"],
-                "fechaCreacion": str(row["fechaCreacion"]) if row["fechaCreacion"] else None,
-                "descripcion": row["descripcion"],
-                "reunion": {
-                    "ID_Reunion": row["ID_Reunion"],
-                    "tipo": row["reunion_tipo"],
-                    "fecha": str(row["reunion_fecha"]) if row["reunion_fecha"] else None
-                } if row["ID_Reunion"] else None
-            }
-            temarios.append(item)
-
-        return jsonify(temarios), 200
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        SELECT tp.*, r.fecha AS reunion_fecha, r.tipo AS reunion_tipo, r.subtipo AS reunion_subtipo, r.estado AS reunion_estado
+        FROM temarioprovisorio tp
+        LEFT JOIN reunion r ON r.ID_Reunion = tp.ID_Reunion
+        ORDER BY tp.ID_TemarioProvisorio DESC
+        """
+    )
+    for r in rows:
+        r["temas"] = query(
+            "SELECT * FROM tema WHERE ID_TemarioProvisorio = %s ORDER BY orden ASC, ID_Tema ASC",
+            (r["ID_TemarioProvisorio"],),
+        )
+    return jsonify(rows), 200
 
 
-# ==========================================
-# OBTENER POR ID
-# ==========================================
+@token_required
 def obtener_temario_por_id(id):
-    try:
-        sql = """
-            SELECT 
-                tp.ID_TemarioProvisorio,
-                tp.ID_Reunion,
-                tp.estado,
-                tp.fechaCreacion,
-                tp.descripcion,
-                r.tipo AS reunion_tipo,
-                r.fecha AS reunion_fecha
-            FROM temarioprovisorio tp
-            LEFT JOIN reunion r ON tp.ID_Reunion = r.ID_Reunion
-            WHERE tp.ID_TemarioProvisorio = %s
-        """
-        row = query(sql, (id,), one=True)
-
-        if not row:
-            return jsonify({"error": "Temario no encontrado"}), 404
-
-        temario = {
-            "ID_TemarioProvisorio": row["ID_TemarioProvisorio"],
-            "ID_Reunion": row["ID_Reunion"],
-            "estado": row["estado"],
-            "fechaCreacion": str(row["fechaCreacion"]) if row["fechaCreacion"] else None,
-            "descripcion": row["descripcion"],
-            "reunion": {
-                "ID_Reunion": row["ID_Reunion"],
-                "tipo": row["reunion_tipo"],
-                "fecha": str(row["reunion_fecha"]) if row["reunion_fecha"] else None
-            } if row["ID_Reunion"] else None
-        }
-
-        return jsonify(temario), 200
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    r = query("SELECT * FROM temarioprovisorio WHERE ID_TemarioProvisorio = %s", (id,), one=True)
+    if not r:
+        return jsonify({"error": "Temario no encontrado"}), 404
+    r["temas"] = query("SELECT * FROM tema WHERE ID_TemarioProvisorio = %s ORDER BY orden ASC, ID_Tema ASC", (id,))
+    return jsonify(r), 200
 
 
-# ==========================================
-# ACTUALIZAR
-# ==========================================
+@roles_required("administrador", "director", "secretaria")
 def actualizar_temario(id):
-    try:
-        datos = request.json
-
-        temario = query("SELECT * FROM temarioprovisorio WHERE ID_TemarioProvisorio = %s", (id,), one=True)
-        if not temario:
-            return jsonify({"error": "Temario no encontrado"}), 404
-
-        id_reunion = datos.get("ID_Reunion") or datos.get("idReunion")
-        if id_reunion:
-            reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (id_reunion,), one=True)
-            if not reunion:
-                return jsonify({"error": "Reunión no encontrada"}), 404
-
-        campos = []
-        params = []
-
-        mapeo = {
-            "ID_Reunion": id_reunion,
-            "estado": datos.get("estado"),
-            "fechaCreacion": datos.get("fechaCreacion"),
-            "descripcion": datos.get("descripcion")
-        }
-
-        for clave, valor in mapeo.items():
-            if valor is not None:
-                campos.append(f"{clave} = %s")
-                params.append(valor)
-
-        if not campos:
-            return jsonify({"error": "No hay datos para actualizar"}), 400
-
-        params.append(id)
-        sql = f"UPDATE temarioprovisorio SET {', '.join(campos)} WHERE ID_TemarioProvisorio = %s"
-
-        execute(sql, params)
-
-        return jsonify({"mensaje": "Temario actualizado correctamente"}), 200
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    existente = query("SELECT * FROM temarioprovisorio WHERE ID_TemarioProvisorio = %s", (id,), one=True)
+    if not existente:
+        return jsonify({"error": "Temario no encontrado"}), 404
+    if _reunion_bloqueada_odd(id):
+        return jsonify({"error": "No se puede modificar el Orden del Día una vez iniciada o cerrada la sesión."}), 409
+    data = request.get_json(silent=True) or {}
+    execute(
+        "UPDATE temarioprovisorio SET estado = %s, descripcion = %s, modificadoAntesInicio = 1 WHERE ID_TemarioProvisorio = %s",
+        (data.get("estado", existente["estado"]), data.get("descripcion", existente["descripcion"]), id),
+    )
+    registrar_auditoria("ACTUALIZAR_TEMARIO", "temarioprovisorio", id, data)
+    return obtener_temario_por_id(id)
 
 
-# ==========================================
-# ELIMINAR
-# ==========================================
+@roles_required("administrador", "secretaria")
 def eliminar_temario(id):
-    try:
-        temario = query("SELECT * FROM temarioprovisorio WHERE ID_TemarioProvisorio = %s", (id,), one=True)
-        if not temario:
-            return jsonify({"error": "Temario no encontrado"}), 404
-
-        execute("DELETE FROM temarioprovisorio WHERE ID_TemarioProvisorio = %s", (id,))
-
-        return jsonify({"mensaje": "Temario eliminado correctamente"}), 200
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    if _reunion_bloqueada_odd(id):
+        return jsonify({"error": "No se puede eliminar un temario de sesión iniciada/cerrada."}), 409
+    execute("DELETE FROM temarioprovisorio WHERE ID_TemarioProvisorio = %s", (id,))
+    return jsonify({"mensaje": "Temario eliminado"}), 200
