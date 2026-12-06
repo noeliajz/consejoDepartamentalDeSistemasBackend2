@@ -1,0 +1,71 @@
+﻿id,pregunta,http,ruta_esperada,grupo,ruta_obtenida,herramientas_obtenidas,tiempo_s,respuesta,ruta_ok,herramienta_ok,respuesta_ok,recall_at_k
+S1,¿Quiénes son los consejeros activos?,200,SQL,SQL,SQL,consultar_consejeros_db,4.56,"Los consejeros activos son:
+
+1. **Sofía Argüello**
+   - Rol: Consejero
+   - Claustro: Docente
+   - Tipo: Suplente
+   - Email: sofia.arguello@ejemplo.test
+
+2. **Lucía Ferrero**
+   - Rol: Consejero
+   - Claustro: Estudiante
+   - Tipo: Titular
+   - Email: lucia.ferrero@ejemplo.test
+
+3. **Carolina Méndez**
+   - Rol: Consejero
+   - Claustro: Docente
+   - Tipo: Titular
+   - Email: carolina.mendez@ejemplo.test
+
+4. **Diego Paz**
+   - Rol: Consejero
+   - Claustro: Graduado
+   - Tipo: Titular
+   - Email: diego.paz@ejemplo.test
+
+5. **Martín Roldán**
+   - Rol: Consejero
+   - Claustro: Docente
+   - Tipo: Titular
+   - Email: martin.roldan@ejemplo.test",True,True,True,
+S2,¿Hubo quórum en la última reunión?,200,SQL,SQL,SQL,consultar_quorum_ultima_reunion,2.57,"Sí, hubo quórum en la última reunión del Consejo, que se llevó a cabo el 15 de octubre de 2026. Se registraron 5 asistencias, de las cuales 4 fueron presentes y 1 ausente. El quórum requerido era de 3 y se alcanzó con 4 presentes. 
+
+Fuente: Reunión del 15/10/2026.",True,True,True,
+S3,¿En qué estado está el expediente 107?,200,SQL,SQL,SQL,buscar_expediente_db,2.42,"El expediente 107, con código EXP-0107, se encuentra en estado ""En comisión"". Pertenece a la categoría ""estudiante"" y está bajo la responsabilidad de la Secretaría Académica. Fue creado el 20 de octubre de 2026 y su ingreso al Consejo fue el 22 de octubre de 2026. Actualmente, no tiene fecha de tratamiento ni salida.
+
+Fuente consultada: Expediente EXP-0107.",True,True,True,
+S4,¿Cuál es el porcentaje de asistencia de Diego Paz?,200,SQL,SQL,SQL,consultar_asistencia_consejero_db,2.14,"El porcentaje de asistencia de Diego Paz es del 0%. 
+
+Fuentes consultadas: Asistencia de Diego Paz.",True,True,False,
+S5,¿Cómo fue la votación de la prórroga del Trabajo Final de Grado?,200,SQL,SQL,SQL,consultar_votacion_tema_db,2.21,No se encontró la información solicitada.,True,True,False,
+S6,¿De qué trata la disposición número 46?,200,SQL,SQL,SQL,buscar_disposiciones_db,2.83,"La disposición número 46, del año 2026, trata sobre ""Llamar a concurso docente de Bases de Datos y prorrogar la entrega del Trabajo Final de Grado"". Su estado es ""Vigente"" y está asociada al acta número 302. 
+
+Fuentes consultadas: Disposición N.° 46, Acta N.° 302.",True,True,True,
+R1,¿Por qué votó en contra Lucía Ferrero en la modificación de correlatividades de Sistemas Operativos?,200,RAG,RAG,RAG+SQL,consultar_votacion_tema_db;buscar_en_actas,4.9,"Lucía Ferrero votó en contra de la modificación de correlatividades de Sistemas Operativos porque sostiene que la medida retrasaría el avance de los estudiantes que ya están cursando el tercer año. 
+
+Esta votación se realizó en el contexto del expediente 102, que fue aprobado con tres votos a favor y uno en contra. La modificación establece que para cursar Sistemas Operativos sea necesario tener regularizada Arquitectura de Computadoras.
+
+Fuentes consultadas: Acta N.° 301.",False,True,True,True
+R2,¿Hasta cuándo se prorrogó la entrega del Trabajo Final de Grado?,200,RAG,RAG,RAG,buscar_en_actas,2.58,"La entrega del Trabajo Final de Grado se prorrogó hasta el 30 de noviembre de 2026. Esta decisión fue aprobada en la reunión correspondiente con dos votos a favor y uno en contra. 
+
+Fuente: Acta N.° 302.",True,True,True,True
+R3,¿Qué se resolvió sobre la mesa de examen de Legislación?,200,RAG,RAG,RAG,buscar_en_actas,4.1,"Se resolvió lo siguiente sobre la mesa de examen de Legislación:
+
+1. Se aprobó un llamado extra para la mesa de examen de Legislación el 3 de diciembre de 2026, a pedido del Centro de Estudiantes. Esta decisión fue aprobada con tres votos a favor y la abstención de la consejera Sofía Argüello, quien sugirió evaluar a futuro un mecanismo general para llamados adicionales.
+
+2. Además, se aprobó por unanimidad el calendario de mesas de examen, que incluye la primera mesa del 23 al 27 de noviembre de 2026 y la segunda mesa del 14 al 18 de diciembre de 2026.
+
+Fuentes consultadas: Acta N.° 303, Reunión del 15 de octubre de 2026.",True,True,True,True
+R4,¿Cómo estará integrado el tribunal del concurso de Bases de Datos?,200,RAG,RAG,RAG+SQL,buscar_expediente_db;buscar_expedientes_db;buscar_disposiciones_db;buscar_en_actas,5.9,"El tribunal del concurso de la cátedra de Bases de Datos estará integrado por tres miembros: dos docentes de la carrera y un profesor externo. Esta decisión fue aprobada en la reunión del 10 de septiembre de 2026, donde se registraron dos votos a favor y una abstención de la consejera Lucía Ferrero.
+
+Fuentes consultadas: Acta N.° 302.",False,True,True,True
+R5,¿Por qué votó en contra Martín Roldán en la prórroga del Trabajo Final de Grado?,200,RAG/RAG+SQL,RAG,RAG+SQL,consultar_votacion_tema_db;buscar_en_actas,4.76,"Martín Roldán votó en contra de la prórroga para la entrega del Trabajo Final de Grado porque considera que debía exigirse al estudiante la presentación previa de un plan de trabajo actualizado. La prórroga fue aprobada por dos votos a favor y uno en contra.
+
+Fuentes consultadas: Acta N.° 302.",True,True,True,True
+C1,¿Qué se resolvió sobre el expediente 104 y en qué estado está?,200,RAG+SQL,RAG+SQL,RAG+SQL,buscar_expediente_db;buscar_en_actas,3.01,"El expediente 104, que corresponde a un pedido de prórroga para la entrega del Trabajo Final de Grado, se encuentra en estado ""Resuelto"". La prórroga fue concedida hasta el 30 de noviembre de 2026.
+
+Fuentes consultadas: Acta N.° 302.",True,True,True,True
+N1,¿Qué se resolvió sobre la compra de un telescopio en las actas?,200,RAG,RAG,RAG,buscar_en_actas,2.71,No se encontró la información solicitada.,True,True,True,
+N2,¿Qué dice el expediente 99999?,200,SQL,SQL,SQL,buscar_expediente_db,2.33,No se encontró la información solicitada.,True,True,True,

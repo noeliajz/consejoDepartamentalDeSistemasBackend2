@@ -1,0 +1,190 @@
+[
+  {
+    "id": "S1",
+    "pregunta": "¿Quiénes son los consejeros activos?",
+    "ruta_esperada": "SQL",
+    "herramientas_esperadas": [
+      "consultar_consejeros_db"
+    ],
+    "esperado_contiene": [
+      "Méndez",
+      "Roldán",
+      "Ferrero",
+      "Paz",
+      "Argüello"
+    ],
+    "acta_esperada": null,
+    "sin_resultado": false
+  },
+  {
+    "id": "S2",
+    "pregunta": "¿Hubo quórum en la última reunión?",
+    "ruta_esperada": "SQL",
+    "herramientas_esperadas": [
+      "consultar_quorum_ultima_reunion"
+    ],
+    "esperado_contiene": [
+      "quórum",
+      "4"
+    ],
+    "acta_esperada": null,
+    "sin_resultado": false
+  },
+  {
+    "id": "S3",
+    "pregunta": "¿En qué estado está el expediente 107?",
+    "ruta_esperada": "SQL",
+    "herramientas_esperadas": [
+      "buscar_expediente_db"
+    ],
+    "esperado_contiene": [
+      "En comisión"
+    ],
+    "acta_esperada": null,
+    "sin_resultado": false
+  },
+  {
+    "id": "S4",
+    "pregunta": "¿Cuál es el porcentaje de asistencia de Diego Paz?",
+    "ruta_esperada": "SQL",
+    "herramientas_esperadas": [
+      "consultar_asistencia_consejero_db"
+    ],
+    "esperado_contiene": [
+      "33"
+    ],
+    "acta_esperada": null,
+    "sin_resultado": false
+  },
+  {
+    "id": "S5",
+    "pregunta": "¿Cómo fue la votación de la prórroga del Trabajo Final de Grado?",
+    "ruta_esperada": "SQL",
+    "herramientas_esperadas": [
+      "consultar_votacion_tema_db"
+    ],
+    "esperado_contiene": [
+      "aprobado"
+    ],
+    "acta_esperada": null,
+    "sin_resultado": false
+  },
+  {
+    "id": "S6",
+    "pregunta": "¿De qué trata la disposición número 46?",
+    "ruta_esperada": "SQL",
+    "herramientas_esperadas": [
+      "buscar_disposiciones_db"
+    ],
+    "esperado_contiene": [
+      "Bases de Datos"
+    ],
+    "acta_esperada": null,
+    "sin_resultado": false
+  },
+  {
+    "id": "R1",
+    "pregunta": "¿Por qué votó en contra Lucía Ferrero en la modificación de correlatividades de Sistemas Operativos?",
+    "ruta_esperada": "RAG",
+    "herramientas_esperadas": [
+      "buscar_en_actas"
+    ],
+    "esperado_contiene": [
+      "estudiantes"
+    ],
+    "acta_esperada": 301,
+    "sin_resultado": false
+  },
+  {
+    "id": "R2",
+    "pregunta": "¿Hasta cuándo se prorrogó la entrega del Trabajo Final de Grado?",
+    "ruta_esperada": "RAG",
+    "herramientas_esperadas": [
+      "buscar_en_actas"
+    ],
+    "esperado_contiene": [
+      "30 de noviembre"
+    ],
+    "acta_esperada": 302,
+    "sin_resultado": false
+  },
+  {
+    "id": "R3",
+    "pregunta": "¿Qué se resolvió sobre la mesa de examen de Legislación?",
+    "ruta_esperada": "RAG",
+    "herramientas_esperadas": [
+      "buscar_en_actas"
+    ],
+    "esperado_contiene": [
+      "3 de diciembre"
+    ],
+    "acta_esperada": 303,
+    "sin_resultado": false
+  },
+  {
+    "id": "R4",
+    "pregunta": "¿Cómo estará integrado el tribunal del concurso de Bases de Datos?",
+    "ruta_esperada": "RAG",
+    "herramientas_esperadas": [
+      "buscar_en_actas"
+    ],
+    "esperado_contiene": [
+      "externo"
+    ],
+    "acta_esperada": 302,
+    "sin_resultado": false
+  },
+  {
+    "id": "R5",
+    "pregunta": "¿Por qué votó en contra Martín Roldán en la prórroga del Trabajo Final de Grado?",
+    "ruta_esperada": [
+      "RAG",
+      "RAG+SQL"
+    ],
+    "herramientas_esperadas": [
+      "buscar_en_actas"
+    ],
+    "esperado_contiene": [
+      "plan de trabajo"
+    ],
+    "acta_esperada": 302,
+    "sin_resultado": false
+  },
+  {
+    "id": "C1",
+    "pregunta": "¿Qué se resolvió sobre el expediente 104 y en qué estado está?",
+    "ruta_esperada": "RAG+SQL",
+    "herramientas_esperadas": [
+      "buscar_expediente_db",
+      "buscar_en_actas"
+    ],
+    "esperado_contiene": [
+      "30 de noviembre",
+      "Resuelto"
+    ],
+    "acta_esperada": 302,
+    "sin_resultado": false
+  },
+  {
+    "id": "N1",
+    "pregunta": "¿Qué se resolvió sobre la compra de un telescopio en las actas?",
+    "ruta_esperada": "RAG",
+    "herramientas_esperadas": [
+      "buscar_en_actas"
+    ],
+    "esperado_contiene": [],
+    "acta_esperada": null,
+    "sin_resultado": true
+  },
+  {
+    "id": "N2",
+    "pregunta": "¿Qué dice el expediente 99999?",
+    "ruta_esperada": "SQL",
+    "herramientas_esperadas": [
+      "buscar_expediente_db"
+    ],
+    "esperado_contiene": [],
+    "acta_esperada": null,
+    "sin_resultado": true
+  }
+]
