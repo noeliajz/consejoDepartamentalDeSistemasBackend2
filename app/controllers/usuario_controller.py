@@ -61,7 +61,7 @@ def crear_usuario():
         return jsonify({"error": f"Error al crear usuario: {str(e)}"}), 500
 
 
-@token_required
+@roles_required("administrador")
 def obtener_usuarios():
     try:
         q_txt = (request.args.get("q") or "").strip().lower()
@@ -88,7 +88,7 @@ def obtener_usuarios():
         return jsonify({"error": f"Error al obtener usuarios: {str(e)}"}), 500
 
 
-@token_required
+@roles_required("administrador")
 def obtener_usuario_por_id(id):
     try:
         row = query("SELECT * FROM usuario WHERE ID_Usuario = %s", (id,), one=True)

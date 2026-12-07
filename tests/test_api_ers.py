@@ -276,3 +276,124 @@ def test_licencia_no_suma_falta_y_cierre_sesion_genera_acta_y_disposicion(client
         execute("DELETE FROM consejero WHERE ID_Consejero = %s", (cid,))
         execute("DELETE FROM usuario WHERE ID_Usuario = %s", (uid,))
         execute("DELETE FROM constitucion WHERE ID_Constitucion = %s", (const_id,))
+
+
+def test_regla_baja_5_alternadas_art12_y_suplente(client):
+    """RF-US-08 / Art. 12 Reglamento Interno UTN: 5 faltas alternadas en el año dan baja automática."""
+    token = _login(client)
+    hdr = {"Authorization": f"Bearer {token}"}
+
+    const_id = execute(
+        "INSERT INTO constitucion (fechaInicio, descripcion, estado) VALUES ('2026-01-01', 'Const Test 5 Alt', 'Activa')"
+    )
+    u_tit = execute(
+        "INSERT INTO usuario (nombre, apellido, mail, password_hash, celular, claustro, tipo, rol, estado) VALUES ('TitAlt','Test','titular.alt5@frt.utn.edu.ar',%s,'3815000011','Estudiante','titular','consejero','Activo')",
+        (hash_password("123456"),),
+    )
+    u_sup = execute(
+        "INSERT INTO usuario (nombre, apellido, mail, password_hash, celular, claustro, tipo, rol, estado) VALUES ('SupAlt','Test','suplente.alt5@frt.utn.edu.ar',%s,'3815000012','Estudiante','suplente','consejero','Inactivo')",
+        (hash_password("123456"),),
+    )
+    c_tit = execute(
+        "INSERT INTO consejero (ID_Usuario, ID_Constitucion, fechaInicioMandato) VALUES (%s,%s,'2026-01-01')",
+        (u_tit, const_id),
+    )
+    c_sup = execute(
+        "INSERT INTO consejero (ID_Usuario, ID_Constitucion, fechaInicioMandato) VALUES (%s,%s,'2026-01-01')",
+        (u_sup, const_id),
+    )
+    r_ids = []
+    # 7 reuniones alternando: ausente, ausente, presente, ausente, ausente, presente, ausente -> max 2 consec., 5 alternadas
+    secuencia = [
+        ("2026-02-01", "ausente"),
+        ("2026-03-01", "ausente"),
+        ("2026-04-01", "presente"),
+        ("2026-05-01", "ausente"),
+        ("2026-06-01", "ausente"),
+        ("2026-07-01", "presente"),
+        ("2026-08-01", "ausente"),
+    ]
+    try:
+        for idx, (f, est) in enumerate(secuencia, start=1):
+            rid = execute(
+                "INSERT INTO reunion (tipo, subtipo, estado, anioLectivo, fecha, lugar, quorumPresente, quorumRequerido) VALUES ('Consejo','Ordinaria','Convocada',2026,%s,'Sala UTN',1,1)",
+                (f,),
+            )
+            r_ids.append(rid)
+            resp = client.post(
+                "/api/asistencias",
+                headers=hdr,
+                json={"ID_Reunion": rid, "ID_Consejero": c_tit, "estado": est, "fecha": f},
+            )
+            assert resp.status_code == 201
+            ev = resp.get_json()["evaluacion_faltas"]
+            if idx < len(secuencia):
+                assert ev["baja_automatica"] is False
+            else:
+                assert ev["baja_automatica"] is True
+                assert ev["faltasConsecutivas"] == 2
+                assert ev["faltasAlternadas"] == 5
+                assert ev["suplente_activado"]["ID_Consejero"] == c_sup
+    finally:
+        for rid in r_ids:
+            execute("DELETE FROM reunion WHERE ID_Reunion = %s", (rid,))
+        execute("DELETE FROM consejero WHERE ID_Consejero IN (%s, %s)", (c_tit, c_sup))
+        execute("DELETE FROM usuario WHERE ID_Usuario IN (%s, %s)", (u_tit, u_sup))
+        execute("DELETE FROM constitucion WHERE ID_Constitucion = %s", (const_id,))
+
+
+def test_permisos_por_rol_ers(client):
+    """Verifica permisos estrictos ERS para administrador, director, secretaria y consejero."""
+    admin_tok = _login(client)
+    hdr_admin = {"Authorization": f"Bearer {admin_tok}"}
+
+    creados = []
+    tokens = {}
+    for rol_name in ("director", "secretaria", "consejero"):
+        mail = f"test.{rol_name}.permisos@frt.utn.edu.ar"
+        execute("DELETE FROM usuario WHERE mail = %s", (mail,))
+        uid = execute(
+            "INSERT INTO usuario (nombre, apellido, mail, password_hash, rol, estado, tipo, claustro) VALUES (%s,'Perm',%s,%s,%s,'Activo','titular','Docente')",
+            (rol_name.capitalize(), mail, hash_password("ClavePerm123!"), rol_name),
+        )
+        creados.append(uid)
+        tokens[rol_name] = _login(client, mail=mail, password="ClavePerm123!")
+
+    hdr_dir = {"Authorization": f"Bearer {tokens['director']}"}
+    hdr_sec = {"Authorization": f"Bearer {tokens['secretaria']}"}
+    hdr_cons = {"Authorization": f"Bearer {tokens['consejero']}"}
+
+    rid = execute(
+        "INSERT INTO reunion (tipo, subtipo, estado, anioLectivo, fecha, lugar, quorumPresente, quorumRequerido) VALUES ('Consejo','Ordinaria','Cerrada',2026,'2026-09-10','Sala UTN',1,1)"
+    )
+    aid = execute(
+        "INSERT INTO acta (ID_Reunion, numeroActa, descripcion, estado, estadoTexto) VALUES (%s, 9999, 'Acta prueba roles', 0, 'Borrador')",
+        (rid,),
+    )
+    try:
+        # 1. GET /api/usuarios: solo administrador
+        assert client.get("/api/usuarios", headers=hdr_admin).status_code == 200
+        assert client.get("/api/usuarios", headers=hdr_dir).status_code == 403
+        assert client.get("/api/usuarios", headers=hdr_sec).status_code == 403
+        assert client.get("/api/usuarios", headers=hdr_cons).status_code == 403
+
+        # 2. Módulo Consejeros (CU-09): Admin todo, Director/Secretaria solo lectura, Consejero sin acceso
+        assert client.get("/api/consejeros", headers=hdr_admin).status_code == 200
+        assert client.get("/api/consejeros", headers=hdr_dir).status_code == 200
+        assert client.get("/api/consejeros", headers=hdr_sec).status_code == 200
+        assert client.get("/api/consejeros", headers=hdr_cons).status_code == 403
+        assert client.get("/api/licencias", headers=hdr_cons).status_code == 403
+        assert client.post("/api/consejeros", headers=hdr_dir, json={}).status_code == 403
+        assert client.post("/api/consejeros", headers=hdr_sec, json={}).status_code == 403
+        assert client.post("/api/licencias", headers=hdr_dir, json={}).status_code == 403
+        assert client.post("/api/licencias", headers=hdr_sec, json={}).status_code == 403
+
+        # 3. Aprobación de actas (RF-AC-04): solo director o administrador (NO secretaria ni consejero)
+        assert client.post(f"/api/actas-reunion/{aid}/aprobar", headers=hdr_cons, json={}).status_code == 403
+        assert client.post(f"/api/actas-reunion/{aid}/aprobar", headers=hdr_sec, json={}).status_code == 403
+        assert client.post(f"/api/actas-reunion/{aid}/aprobar", headers=hdr_dir, json={}).status_code == 200
+    finally:
+        execute("DELETE FROM acta WHERE ID_Acta = %s", (aid,))
+        execute("DELETE FROM reunion WHERE ID_Reunion = %s", (rid,))
+        for uid in creados:
+            execute("DELETE FROM usuario WHERE ID_Usuario = %s", (uid,))

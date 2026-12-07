@@ -140,7 +140,7 @@ def actualizar_acta_reunion(id):
     return obtener_acta_reunion_por_id(id)
 
 
-@roles_required("administrador", "director", "secretaria")
+@roles_required("administrador", "director")
 def aprobar_acta_reunion(id):
     """RF-AC-04 / CU-13: Aprueba formalmente el acta y la bloquea para futuras ediciones."""
     existente = query("SELECT * FROM acta WHERE ID_Acta = %s", (id,), one=True)
