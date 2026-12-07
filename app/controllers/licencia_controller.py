@@ -5,7 +5,7 @@ from app.services.audit_service import registrar_auditoria
 from app.services.auth_service import roles_required, token_required
 
 
-@roles_required("administrador", "director", "secretaria", "consejero")
+@roles_required("administrador")
 def crear_licencia():
     try:
         data = request.get_json(silent=True) or {}
@@ -50,7 +50,7 @@ def crear_licencia():
         return jsonify({"error": f"Error al crear licencia: {str(e)}"}), 500
 
 
-@token_required
+@roles_required("administrador", "director", "secretaria")
 def obtener_licencias():
     try:
         id_consejero = request.args.get("ID_Consejero")
@@ -84,7 +84,7 @@ def obtener_licencias():
         return jsonify({"error": f"Error al obtener licencias: {str(e)}"}), 500
 
 
-@token_required
+@roles_required("administrador", "director", "secretaria")
 def obtener_licencia_por_id(id):
     try:
         row = query("SELECT * FROM licencia WHERE ID_Licencia = %s", (id,), one=True)
@@ -95,7 +95,7 @@ def obtener_licencia_por_id(id):
         return jsonify({"error": f"Error al obtener licencia: {str(e)}"}), 500
 
 
-@roles_required("administrador", "director", "secretaria")
+@roles_required("administrador")
 def actualizar_licencia(id):
     try:
         existente = query("SELECT * FROM licencia WHERE ID_Licencia = %s", (id,), one=True)
@@ -125,7 +125,7 @@ def actualizar_licencia(id):
         return jsonify({"error": f"Error al actualizar licencia: {str(e)}"}), 500
 
 
-@roles_required("administrador", "director", "secretaria")
+@roles_required("administrador")
 def finalizar_licencia(id):
     try:
         existente = query("SELECT * FROM licencia WHERE ID_Licencia = %s", (id,), one=True)
@@ -138,7 +138,7 @@ def finalizar_licencia(id):
         return jsonify({"error": f"Error al finalizar licencia: {str(e)}"}), 500
 
 
-@roles_required("administrador", "secretaria")
+@roles_required("administrador")
 def eliminar_licencia(id):
     try:
         existente = query("SELECT * FROM licencia WHERE ID_Licencia = %s", (id,), one=True)

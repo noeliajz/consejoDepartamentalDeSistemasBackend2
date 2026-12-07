@@ -1,11 +1,19 @@
-from flask import Blueprint, Response, jsonify, request
+from urllib.parse import urlencode
+
+from flask import Blueprint, Response, jsonify, redirect, request
+
 from app.services.audit_service import registrar_auditoria
 from app.services.auth_service import roles_required, token_required
 from app.services.drive_service import (
+    _default_frontend_url,
+    complete_oauth_callback,
+    create_oauth_authorization_url,
     delete_drive_or_local,
+    disconnect_drive,
     download_file_bytes,
     drive_status,
     get_drive_service,
+    get_or_create_target_folder,
     list_drive_and_local_files,
     save_local_file,
     upload_to_drive_or_local,
@@ -18,6 +26,62 @@ drive_bp = Blueprint("drive_bp", __name__)
 @token_required
 def get_drive_status():
     return jsonify(drive_status()), 200
+
+
+@drive_bp.route("/drive/auth-url", methods=["GET"])
+@roles_required("administrador", "director", "secretaria")
+def get_drive_auth_url():
+    try:
+        origin = request.headers.get("Origin") or request.args.get("frontend_url") or _default_frontend_url()
+        callback_url = f"{request.url_root.rstrip('/')}/api/drive/oauth/callback"
+        data = create_oauth_authorization_url(
+            redirect_uri=None,  # usa GOOGLE_OAUTH_REDIRECT_URI (http://localhost:5000/api/drive/oauth/callback)
+            frontend_url=origin,
+        )
+        return jsonify(data), 200
+    except Exception as e:
+        return jsonify({"error": f"No se pudo iniciar la conexión con Google Drive: {str(e)}"}), 500
+
+
+@drive_bp.route("/drive/oauth/callback", methods=["GET"])
+def drive_oauth_callback():
+    frontend_base = _default_frontend_url()
+    error = request.args.get("error")
+    if error:
+        params = urlencode({"drive": "error", "detail": error})
+        return redirect(f"{frontend_base}/PythonDrive?{params}")
+
+    code = request.args.get("code")
+    state = request.args.get("state")
+    if not code or not state:
+        params = urlencode({"drive": "error", "detail": "Faltan parámetros de autorización de Google."})
+        return redirect(f"{frontend_base}/PythonDrive?{params}")
+
+    try:
+        res = complete_oauth_callback(code=code, state=state)
+        target_frontend = res.get("frontend_url") or frontend_base
+        params = urlencode({
+            "drive": "connected",
+            "cuenta": res.get("cuenta") or "",
+        })
+        return redirect(f"{target_frontend}/PythonDrive?{params}")
+    except Exception as e:
+        params = urlencode({"drive": "error", "detail": str(e)})
+        return redirect(f"{frontend_base}/PythonDrive?{params}")
+
+
+@drive_bp.route("/drive/disconnect", methods=["POST"])
+@roles_required("administrador", "director", "secretaria")
+def disconnect_drive_route():
+    try:
+        removed = disconnect_drive()
+        registrar_auditoria("DESCONECTAR_DRIVE", "drive", "oauth", "Token de Google Drive eliminado")
+        return jsonify({
+            "mensaje": "Google Drive desconectado correctamente." if removed else "Google Drive ya estaba desconectado.",
+            "conectado": False,
+        }), 200
+    except Exception as e:
+        return jsonify({"error": f"Error al desconectar Google Drive: {str(e)}"}), 500
 
 
 @drive_bp.route("/files", methods=["GET"])
@@ -42,7 +106,12 @@ def upload_file_route():
         saved = save_local_file(file_storage=f, filename=f.filename)
         res = upload_to_drive_or_local(saved["rutaLocal"], f.filename, f.mimetype or "application/octet-stream")
         registrar_auditoria("SUBIR_ARCHIVO_DRIVE", "drive", res.get("driveFileId") or saved["nombreArchivo"], f.filename)
-        return jsonify({"mensaje": "Archivo subido correctamente", **res}), 201
+        msg = (
+            "Archivo subido correctamente a Google Drive."
+            if res.get("storage") == "google_drive"
+            else "Archivo guardado en respaldo local (conectá Google Drive para subirlo a la nube)."
+        )
+        return jsonify({"mensaje": msg, **res}), 201
     except Exception as e:
         return jsonify({"error": f"Error al subir archivo: {str(e)}"}), 500
 
@@ -57,7 +126,7 @@ def download_file_route(file_id):
         return Response(
             data,
             mimetype=mime or "application/octet-stream",
-            headers={"Content-Disposition": f"attachment; filename={name}"},
+            headers={"Content-Disposition": f'attachment; filename="{name}"'},
         )
     except Exception as e:
         return jsonify({"error": f"Error al descargar archivo: {str(e)}"}), 500
@@ -83,10 +152,17 @@ def create_doc_route():
     title = data.get("title") or "Documento Consejo Departamental UTN-FRT"
     service = get_drive_service()
     if not service:
-        return jsonify({"error": "Google Drive no está autenticado (falta token.pickle). Use la subida de archivos local o autentique OAuth."}), 400
+        return jsonify({"error": "Google Drive no está autenticado. Conectá Google Drive primero."}), 400
+    folder_id, _ = get_or_create_target_folder(service)
     meta = {"name": title, "mimeType": "application/vnd.google-apps.document"}
-    created = service.files().create(body=meta, fields="id, name").execute()
-    return jsonify({"documentId": created["id"], "title": created["name"]}), 201
+    if folder_id:
+        meta["parents"] = [folder_id]
+    created = service.files().create(body=meta, fields="id, name, webViewLink").execute()
+    return jsonify({
+        "documentId": created["id"],
+        "title": created["name"],
+        "webViewLink": created.get("webViewLink"),
+    }), 201
 
 
 @drive_bp.route("/create-sheet", methods=["POST"])
@@ -96,7 +172,14 @@ def create_sheet_route():
     title = data.get("title") or "Planilla Consejo Departamental UTN-FRT"
     service = get_drive_service()
     if not service:
-        return jsonify({"error": "Google Drive no está autenticado (falta token.pickle)."}), 400
+        return jsonify({"error": "Google Drive no está autenticado. Conectá Google Drive primero."}), 400
+    folder_id, _ = get_or_create_target_folder(service)
     meta = {"name": title, "mimeType": "application/vnd.google-apps.spreadsheet"}
-    created = service.files().create(body=meta, fields="id, name").execute()
-    return jsonify({"spreadsheetId": created["id"], "title": created["name"]}), 201
+    if folder_id:
+        meta["parents"] = [folder_id]
+    created = service.files().create(body=meta, fields="id, name, webViewLink").execute()
+    return jsonify({
+        "spreadsheetId": created["id"],
+        "title": created["name"],
+        "webViewLink": created.get("webViewLink"),
+    }), 201

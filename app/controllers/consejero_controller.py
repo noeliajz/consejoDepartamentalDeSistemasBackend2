@@ -57,7 +57,7 @@ def _enriquecer_consejero(c_row: dict, incluir_detalles=False) -> dict:
     return item
 
 
-@roles_required("administrador", "director", "secretaria")
+@roles_required("administrador")
 def crear_consejero():
     try:
         data = request.get_json(silent=True) or {}
@@ -112,7 +112,7 @@ def crear_consejero():
         return jsonify({"error": f"Error al crear consejero: {str(e)}"}), 500
 
 
-@token_required
+@roles_required("administrador", "director", "secretaria")
 def obtener_consejeros():
     try:
         q_txt = (request.args.get("q") or "").strip().lower()
@@ -152,7 +152,7 @@ def obtener_consejeros():
         return jsonify({"error": f"Error al obtener consejeros: {str(e)}"}), 500
 
 
-@token_required
+@roles_required("administrador", "director", "secretaria")
 def obtener_consejero_por_id(id):
     try:
         row = query(
@@ -172,7 +172,7 @@ def obtener_consejero_por_id(id):
         return jsonify({"error": f"Error al obtener consejero: {str(e)}"}), 500
 
 
-@roles_required("administrador", "director", "secretaria")
+@roles_required("administrador")
 def actualizar_consejero(id):
     try:
         existente = query("SELECT * FROM consejero WHERE ID_Consejero = %s", (id,), one=True)
@@ -211,7 +211,7 @@ def actualizar_consejero(id):
         return jsonify({"error": f"Error al actualizar consejero: {str(e)}"}), 500
 
 
-@roles_required("administrador", "director", "secretaria")
+@roles_required("administrador")
 def cerrar_mandato_consejero(id):
     try:
         c_row = query("SELECT * FROM consejero WHERE ID_Consejero = %s", (id,), one=True)
@@ -230,7 +230,7 @@ def cerrar_mandato_consejero(id):
         return jsonify({"error": f"Error al cerrar mandato: {str(e)}"}), 500
 
 
-@roles_required("administrador", "director", "secretaria")
+@roles_required("administrador")
 def recalcular_faltas_consejero(id):
     try:
         anio = request.args.get("anio", type=int) or date.today().year
@@ -242,7 +242,7 @@ def recalcular_faltas_consejero(id):
         return jsonify({"error": f"Error al recalcular faltas: {str(e)}"}), 500
 
 
-@roles_required("administrador", "secretaria")
+@roles_required("administrador")
 def eliminar_consejero(id):
     try:
         existente = query("SELECT * FROM consejero WHERE ID_Consejero = %s", (id,), one=True)
