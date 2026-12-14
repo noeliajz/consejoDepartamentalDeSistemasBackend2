@@ -135,6 +135,49 @@ def generar_pdf_disposicion(disp: dict) -> bytes:
     return bytes(pdf.output())
 
 
+def generar_pdf_orden_dia(reunion: dict, temario: dict = None, temas: list = None) -> bytes:
+    """CU-05: Genera el documento PDF oficial del Orden del Día de una reunión."""
+    fecha_str = str(reunion.get("fecha") or "-")
+    hora_str = reunion.get("horaProgramada") or "-"
+    pdf = UTNPDF(f"Orden del Día — Sesión {reunion.get('subtipo') or 'Ordinaria'} ({fecha_str})")
+    pdf.add_page()
+
+    pdf.set_font("Helvetica", "B", 14)
+    pdf.line_cell(8, f"ORDEN DEL DÍA — REUNIÓN DE {str(reunion.get('tipo') or 'Consejo').upper()}")
+    pdf.set_font("Helvetica", "", 10)
+    pdf.line_cell(6, f"Subtipo: {reunion.get('subtipo') or 'Ordinaria'}   |   Estado: {reunion.get('estado') or 'Convocada'}")
+    pdf.line_cell(6, f"Fecha: {fecha_str}   |   Hora programada: {hora_str}   |   Lugar: {reunion.get('lugar') or '-'}")
+    if reunion.get("comision_nombre"):
+        pdf.line_cell(6, f"Comisión: {reunion.get('comision_nombre')}")
+    if temario and temario.get("descripcion"):
+        pdf.line_cell(6, f"Temario: {temario.get('descripcion')} ({temario.get('estado') or 'Orden del Día'})")
+    pdf.ln(4)
+
+    pdf.set_font("Helvetica", "B", 11)
+    pdf.line_cell(7, f"Puntos del Orden del Día ({len(temas or [])})")
+    pdf.set_font("Helvetica", "", 9.5)
+    if not temas:
+        pdf.body_multi(5.5, "No se registran temas cargados en el Orden del Día para esta reunión.")
+    else:
+        for idx, t in enumerate(temas, start=1):
+            orden = t.get("orden") or idx
+            cat = str(t.get("categoria") or "general").capitalize()
+            desp = t.get("despacho") or "Pendiente"
+            exp_txt = f" | Exp: {t.get('numeroExpediente')}" if t.get("numeroExpediente") else ""
+            linea = f"{orden}. [{cat} | {desp}{exp_txt}] {t.get('descripcion') or '-'}"
+            pdf.body_multi(5.5, linea)
+            pdf.ln(1)
+
+    if reunion.get("observaciones"):
+        pdf.ln(3)
+        pdf.set_font("Helvetica", "B", 10.5)
+        pdf.line_cell(6, "Observaciones")
+        pdf.set_font("Helvetica", "", 9.5)
+        pdf.body_multi(5.5, reunion.get("observaciones"))
+
+    return bytes(pdf.output())
+
+
 def generar_pdf_trazabilidad(expediente: dict, historial: list, dictamenes: list, adjuntos: list) -> bytes:
     pdf = UTNPDF(f"Trazabilidad de Expediente {expediente.get('numeroExpediente') or expediente.get('ID_Expediente')}")
     pdf.add_page()

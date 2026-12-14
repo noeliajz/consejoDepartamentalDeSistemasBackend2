@@ -4,3 +4,6 @@ token.pickle
 credentials.json
 .env
 database/dump_produccion.sql
+.coverage
+.pytest_cache/
+uploads/

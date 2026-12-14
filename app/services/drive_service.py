@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import pickle
@@ -34,6 +35,30 @@ def _token_path():
 def _credentials_path():
     rel = os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json")
     return rel if os.path.isabs(rel) else os.path.join(BASE_DIR, rel)
+
+
+def _bootstrap_drive_files_from_env():
+    """En entornos cloud (Railway), materializa credentials.json y token.pickle desde variables de entorno."""
+    cpath = _credentials_path()
+    if not os.path.exists(cpath):
+        creds_json = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
+        if creds_json:
+            try:
+                with open(cpath, "w", encoding="utf-8") as f:
+                    f.write(creds_json)
+            except Exception:
+                pass
+
+    tpath = _token_path()
+    if not os.path.exists(tpath):
+        token_b64 = os.getenv("GOOGLE_TOKEN_PICKLE_B64", "").strip()
+        if token_b64:
+            try:
+                raw = base64.b64decode(token_b64)
+                with open(tpath, "wb") as f:
+                    f.write(raw)
+            except Exception:
+                pass
 
 
 def _default_account_email():
@@ -75,6 +100,7 @@ def _save_credentials(creds):
 
 
 def get_drive_credentials():
+    _bootstrap_drive_files_from_env()
     tpath = _token_path()
     creds = None
     if os.path.exists(tpath):
@@ -168,6 +194,7 @@ def get_or_create_target_folder(service):
 
 def create_oauth_authorization_url(redirect_uri=None, frontend_url=None) -> dict:
     """Genera la URL oficial de autorización OAuth 2.0 de Google."""
+    _bootstrap_drive_files_from_env()
     creds_path = _credentials_path()
     if not os.path.exists(creds_path):
         raise FileNotFoundError(
@@ -268,6 +295,7 @@ def disconnect_drive() -> bool:
 
 
 def drive_status() -> dict:
+    _bootstrap_drive_files_from_env()
     creds_exists = os.path.exists(_credentials_path())
     token_exists = os.path.exists(_token_path())
     service = get_drive_service()

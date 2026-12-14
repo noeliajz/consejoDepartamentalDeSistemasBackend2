@@ -3,6 +3,10 @@ from flask import jsonify, request
 from app.config.db import execute, query
 from app.services.audit_service import registrar_auditoria
 from app.services.auth_service import roles_required, token_required
+from app.services.notification_service import registrar_y_enviar_notificacion
+from app.services.validation_service import FieldValidator, ValidationError
+
+ESTADOS_TEMARIO = ("Provisorio", "Orden del Día", "Aprobado", "Cerrado")
 
 
 def _reunion_bloqueada_odd(id_temario: int) -> bool:
@@ -20,24 +24,62 @@ def _reunion_bloqueada_odd(id_temario: int) -> bool:
     return bool(tp and tp.get("estado") in ("En Curso", "Cerrada"))
 
 
+def notificar_cambio_odd(id_temario: int, motivo: str = "Se modificó el Orden del Día antes del inicio de la sesión."):
+    """RF-CONS-02: Notifica automáticamente a los consejeros convocados cuando cambia el ODD."""
+    if not id_temario:
+        return
+    tp = query(
+        """
+        SELECT tp.ID_Reunion, r.fecha, r.tipo, r.subtipo, r.estado
+        FROM temarioprovisorio tp
+        JOIN reunion r ON r.ID_Reunion = tp.ID_Reunion
+        WHERE tp.ID_TemarioProvisorio = %s
+        """,
+        (id_temario,),
+        one=True,
+    )
+    if not tp or tp.get("estado") in ("En Curso", "Cerrada"):
+        return
+    convocados = query(
+        """
+        SELECT DISTINCT u.*
+        FROM citacion ci
+        JOIN consejero c ON c.ID_Consejero = ci.ID_Consejero
+        JOIN usuario u ON u.ID_Usuario = c.ID_Usuario
+        WHERE ci.ID_Reunion = %s AND u.estado = 'Activo'
+        """,
+        (tp["ID_Reunion"],),
+    )
+    for u in convocados:
+        registrar_y_enviar_notificacion(
+            u,
+            f"Actualización de Orden del Día ({tp.get('fecha')}) — UTN FRT",
+            f"UTN-FRT | Consejo Departamental: Se actualizó el Orden del Día de la sesión {tp.get('subtipo')} del {tp.get('fecha')}. Detalle: {motivo}",
+            canales=("email",),
+        )
+
+
 @roles_required("administrador", "director", "secretaria")
 def crear_temario():
     try:
-        data = request.get_json(silent=True) or {}
-        id_reunion = data.get("ID_Reunion")
-        if not id_reunion:
-            return jsonify({"error": "ID_Reunion es obligatorio"}), 400
+        v = FieldValidator(request.get_json(silent=True) or {})
+        id_reunion = v.integer("ID_Reunion", "Reunión", required=True, min_val=1)
+        estado = v.enum("estado", "Estado", ESTADOS_TEMARIO, default="Provisorio")
+        fecha_creacion = v.iso_date("fechaCreacion", "Fecha de creación", default=date.today().isoformat())
+        descripcion = v.string("descripcion", "Descripción", max_len=255, default="")
+        v.raise_if_errors()
+
+        if not query("SELECT 1 FROM reunion WHERE ID_Reunion = %s", (id_reunion,), one=True):
+            return jsonify({"error": "La reunión indicada no existe."}), 404
+
         tid = execute(
             "INSERT INTO temarioprovisorio (ID_Reunion, estado, fechaCreacion, descripcion) VALUES (%s, %s, %s, %s)",
-            (
-                id_reunion,
-                data.get("estado") or "Provisorio",
-                data.get("fechaCreacion") or date.today().isoformat(),
-                data.get("descripcion") or "",
-            ),
+            (id_reunion, estado, fecha_creacion, descripcion),
         )
         registrar_auditoria("CREAR_TEMARIO", "temarioprovisorio", tid, {"ID_Reunion": id_reunion})
         return jsonify({"mensaje": "Temario creado", "ID_TemarioProvisorio": tid}), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al crear temario: {str(e)}"}), 500
 
@@ -76,12 +118,20 @@ def actualizar_temario(id):
         return jsonify({"error": "Temario no encontrado"}), 404
     if _reunion_bloqueada_odd(id):
         return jsonify({"error": "No se puede modificar el Orden del Día una vez iniciada o cerrada la sesión."}), 409
+
     data = request.get_json(silent=True) or {}
+    v = FieldValidator(data)
+    estado = v.enum("estado", "Estado", ESTADOS_TEMARIO, required=True) if "estado" in data else existente["estado"]
+    descripcion = v.string("descripcion", "Descripción", max_len=255, default="") if "descripcion" in data else existente["descripcion"]
+    motivo = v.string("motivo", "Motivo de modificación", max_len=255, default="Actualización del Orden del Día.")
+    v.raise_if_errors()
+
     execute(
         "UPDATE temarioprovisorio SET estado = %s, descripcion = %s, modificadoAntesInicio = 1 WHERE ID_TemarioProvisorio = %s",
-        (data.get("estado", existente["estado"]), data.get("descripcion", existente["descripcion"]), id),
+        (estado, descripcion, id),
     )
-    registrar_auditoria("ACTUALIZAR_TEMARIO", "temarioprovisorio", id, data)
+    notificar_cambio_odd(id, motivo)
+    registrar_auditoria("ACTUALIZAR_TEMARIO", "temarioprovisorio", id, {"estado": estado, "motivo": motivo})
     return obtener_temario_por_id(id)
 
 

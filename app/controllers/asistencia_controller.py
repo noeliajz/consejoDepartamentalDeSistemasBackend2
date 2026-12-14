@@ -7,6 +7,7 @@ from app.services.consejo_rules_service import (
     consejero_en_licencia,
     recalcular_asistencia_y_bajas,
 )
+from app.services.validation_service import FieldValidator, ValidationError, parse_query_int
 
 
 def _actualizar_quorum_reunion(id_reunion: int):
@@ -24,14 +25,12 @@ def _actualizar_quorum_reunion(id_reunion: int):
 @roles_required("administrador", "director", "secretaria")
 def crear_asistencia():
     try:
-        data = request.get_json(silent=True) or {}
-        id_reunion = data.get("ID_Reunion")
-        id_consejero = data.get("ID_Consejero")
-        estado = (data.get("estado") or "presente").strip().lower()
-        if estado not in ("presente", "ausente"):
-            return jsonify({"error": "Estado inválido. Use 'presente' o 'ausente'."}), 400
-        if not id_reunion or not id_consejero:
-            return jsonify({"error": "ID_Reunion e ID_Consejero son obligatorios."}), 400
+        v = FieldValidator(request.get_json(silent=True) or {})
+        id_reunion = v.integer("ID_Reunion", "Reunión", required=True, min_val=1)
+        id_consejero = v.integer("ID_Consejero", "Consejero", required=True, min_val=1)
+        estado = v.enum("estado", "Estado de asistencia", ("presente", "ausente"), default="presente", case_insensitive=True)
+        fecha_in = v.iso_date("fecha", "Fecha de asistencia")
+        v.raise_if_errors()
 
         reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (id_reunion,), one=True)
         if not reunion:
@@ -39,8 +38,11 @@ def crear_asistencia():
         if reunion.get("estado") == "Cerrada":
             return jsonify({"error": "La reunión está cerrada; no puede modificarse la asistencia."}), 409
 
-        fecha_asist = data.get("fecha") or str(reunion.get("fecha") or date.today().isoformat())
-        en_lic = consejero_en_licencia(int(id_consejero), date.fromisoformat(str(fecha_asist)[:10]))
+        if not query("SELECT 1 FROM consejero WHERE ID_Consejero = %s", (id_consejero,), one=True):
+            return jsonify({"error": "Consejero no encontrado"}), 404
+
+        fecha_asist = fecha_in or str(reunion.get("fecha") or date.today().isoformat())
+        en_lic = consejero_en_licencia(id_consejero, date.fromisoformat(str(fecha_asist)[:10]))
 
         ya = query(
             "SELECT ID_Asistencia FROM asistencia WHERE ID_Reunion = %s AND ID_Consejero = %s",
@@ -56,9 +58,9 @@ def crear_asistencia():
                 (id_consejero, id_reunion, estado, fecha_asist),
             )
 
-        _actualizar_quorum_reunion(int(id_reunion))
+        _actualizar_quorum_reunion(id_reunion)
         anio = reunion.get("anioLectivo") or int(str(fecha_asist)[:4])
-        novedad = recalcular_asistencia_y_bajas(int(id_consejero), anio=anio, usuario_actor=g.current_user)
+        novedad = recalcular_asistencia_y_bajas(id_consejero, anio=anio, usuario_actor=g.current_user)
         registrar_auditoria("REGISTRAR_ASISTENCIA", "asistencia", aid, {"ID_Reunion": id_reunion, "ID_Consejero": id_consejero, "estado": estado, "enLicencia": en_lic})
         return jsonify({
             "mensaje": "Asistencia registrada correctamente",
@@ -66,6 +68,8 @@ def crear_asistencia():
             "justificadaPorLicencia": en_lic and estado == "ausente",
             "evaluacion_faltas": novedad,
         }), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al registrar asistencia: {str(e)}"}), 500
 
@@ -73,8 +77,8 @@ def crear_asistencia():
 @token_required
 def obtener_asistencias():
     try:
-        id_reunion = request.args.get("ID_Reunion")
-        id_consejero = request.args.get("ID_Consejero")
+        id_reunion = parse_query_int(request.args.get("ID_Reunion"), "ID_Reunion", min_val=1)
+        id_consejero = parse_query_int(request.args.get("ID_Consejero"), "ID_Consejero", min_val=1)
         sql = """
             SELECT a.*, u.ID_Usuario, u.nombre, u.apellido, u.claustro, u.tipo,
                    r.fecha AS reunion_fecha, r.tipo AS reunion_tipo, r.subtipo AS reunion_subtipo
@@ -99,6 +103,8 @@ def obtener_asistencias():
             if r.get("reunion_fecha"):
                 r["reunion_fecha"] = str(r["reunion_fecha"])
         return jsonify(rows), 200
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al obtener asistencias: {str(e)}"}), 500
 
@@ -121,16 +127,18 @@ def actualizar_asistencia(id):
         if reunion and reunion.get("estado") == "Cerrada":
             return jsonify({"error": "No se puede modificar asistencia de una sesión cerrada."}), 409
 
-        data = request.get_json(silent=True) or {}
-        estado = (data.get("estado") or existente["estado"]).strip().lower()
-        if estado not in ("presente", "ausente"):
-            return jsonify({"error": "Estado inválido"}), 400
+        v = FieldValidator(request.get_json(silent=True) or {})
+        estado = v.enum("estado", "Estado", ("presente", "ausente"), default=existente["estado"], case_insensitive=True)
+        v.raise_if_errors()
+
         execute("UPDATE asistencia SET estado = %s WHERE ID_Asistencia = %s", (estado, id))
         _actualizar_quorum_reunion(existente["ID_Reunion"])
         anio = (reunion or {}).get("anioLectivo") or date.today().year
         novedad = recalcular_asistencia_y_bajas(existente["ID_Consejero"], anio=anio, usuario_actor=g.current_user)
         registrar_auditoria("ACTUALIZAR_ASISTENCIA", "asistencia", id, {"estado": estado})
         return jsonify({"mensaje": "Asistencia actualizada", "evaluacion_faltas": novedad}), 200
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al actualizar asistencia: {str(e)}"}), 500
 

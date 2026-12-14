@@ -4,14 +4,17 @@ from app.config.db import execute, query
 from app.services.audit_service import registrar_auditoria
 from app.services.auth_service import roles_required, token_required
 from app.services.consejo_rules_service import registrar_historial_expediente
+from app.services.validation_service import FieldValidator, ValidationError, parse_query_int
 
 dictamen_bp = Blueprint("dictamen_bp", __name__)
+
+RESULTADOS_VALIDOS = ("Favorable", "Desfavorable", "Pendiente")
 
 
 @dictamen_bp.route("/dictamenes", methods=["GET"])
 @token_required
 def listar_dictamenes():
-    id_exp = request.args.get("ID_Expediente")
+    id_exp = parse_query_int(request.args.get("ID_Expediente"), "ID_Expediente", min_val=1)
     sql = """
         SELECT d.*, e.numeroExpediente, e.descripcion AS expediente_descripcion, c.nombre AS comision_nombre
         FROM dictamen d
@@ -31,14 +34,12 @@ def listar_dictamenes():
 @roles_required("administrador", "director", "secretaria", "consejero")
 def emitir_dictamen():
     try:
-        data = request.get_json(silent=True) or {}
-        id_exp = data.get("ID_Expediente")
-        resultado = (data.get("resultado") or "").strip()
-        descripcion = (data.get("descripcion") or "").strip()
-        fecha = data.get("fecha") or date.today().isoformat()
-
-        if not id_exp or not resultado or not descripcion:
-            return jsonify({"error": "ID_Expediente, resultado y descripcion son obligatorios."}), 400
+        v = FieldValidator(request.get_json(silent=True) or {})
+        id_exp = v.integer("ID_Expediente", "Expediente", required=True, min_val=1)
+        resultado = v.string("resultado", "Resultado del dictamen", required=True, min_len=3, max_len=100)
+        descripcion = v.string("descripcion", "Fundamentación del dictamen", required=True, min_len=5, max_len=255)
+        fecha = v.iso_date("fecha", "Fecha", default=date.today().isoformat())
+        v.raise_if_errors()
 
         exp = query("SELECT * FROM expediente WHERE ID_Expediente = %s", (id_exp,), one=True)
         if not exp:
@@ -86,7 +87,7 @@ def emitir_dictamen():
                     ),
                 )
         elif any(k in res_low for k in ("desfavorable", "rechaz")):
-            execute("UPDATE expediente SET despacho = 0, estado = 'Rechazado', motivoRechazo = %s WHERE ID_Expediente = %s", (descripcion, id_exp))
+            execute("UPDATE expediente SET despacho = 0, estado = 'Rechazado', motivoRechazo = %s WHERE ID_Expediente = %s", (descripcion[:255], id_exp))
             registrar_historial_expediente(
                 id_exp,
                 estado_ant,
@@ -101,5 +102,7 @@ def emitir_dictamen():
             "ID_Dictamen": did,
             "ID_Tema": tema_creado,
         }), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al emitir dictamen: {str(e)}"}), 500

@@ -1,4 +1,5 @@
 import os
+import time
 from urllib.parse import urlparse
 import mysql.connector
 from mysql.connector import pooling
@@ -27,20 +28,29 @@ def _db_config():
     }
 
 
+_pool_size = max(10, min(32, int(os.getenv("DB_POOL_SIZE", "20"))))
 pool = pooling.MySQLConnectionPool(
     pool_name="consejo_pool",
-    pool_size=5,
+    pool_size=_pool_size,
     **_db_config(),
 )
 
+
 def get_db():
-    """Devuelve una conexión individual desde el pool, reconectando si expiró."""
-    conn = pool.get_connection()
-    try:
-        conn.ping(reconnect=True, attempts=2, delay=1)
-    except Exception:
-        pass
-    return conn
+    """Devuelve una conexión individual desde el pool, con reintento ante picos de concurrencia."""
+    last_err = None
+    for _ in range(10):
+        try:
+            conn = pool.get_connection()
+            try:
+                conn.ping(reconnect=True, attempts=2, delay=1)
+            except Exception:
+                pass
+            return conn
+        except pooling.PoolError as err:
+            last_err = err
+            time.sleep(0.05)
+    raise last_err
 
 def query(sql, params=None, one=False):
     """SELECT: devuelve lista de dicts (o un dict si one=True)."""

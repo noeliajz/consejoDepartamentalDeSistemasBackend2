@@ -10,6 +10,9 @@ from app.services.notification_service import (
     registrar_y_enviar_notificacion,
     verificar_token_whatsapp_meta,
 )
+from app.services.validation_service import FieldValidator, ValidationError
+
+CANALES_VALIDOS = {"whatsapp", "email", "correo", "mail", "wsp", "wa"}
 
 
 @token_required
@@ -32,24 +35,53 @@ def estado_config_notificaciones():
 
 @roles_required("administrador", "director", "secretaria")
 def enviar_notificaciones():
-    """
-    Envía notificaciones reales por WhatsApp (Meta Business API o enlace wa.me) y/o Email (SMTP)
-    a una lista de usuarioIds, consejeroIds o a todos los consejeros activos, guardando historial en BD.
-    """
     try:
         data = request.get_json(silent=True) or {}
-        asunto = (data.get("asunto") or "Comunicación Oficial — Consejo Departamental de Sistemas UTN FRT").strip()
-        mensaje = (data.get("mensaje") or data.get("contenido") or "").strip()
-        canales = data.get("canales") or ["whatsapp", "email"]
-        if isinstance(canales, str):
-            canales = [canales]
-        if not mensaje:
-            return jsonify({"error": "El contenido del mensaje es obligatorio."}), 400
+        norm = dict(data)
+        if "mensaje" not in norm and "contenido" in norm:
+            norm["mensaje"] = norm["contenido"]
 
-        usuario_ids = data.get("usuarioIds") or []
-        consejero_ids = data.get("consejeroIds") or []
-        solo_activos = data.get("soloActivos", True)
-        id_citacion = data.get("ID_Citacion")
+        v = FieldValidator(norm)
+        asunto = v.string("asunto", "Asunto", min_len=3, max_len=200, default="Comunicación Oficial — Consejo Departamental de Sistemas UTN FRT")
+        mensaje = v.string("mensaje", "Contenido del mensaje", required=True, min_len=5, max_len=2000)
+        solo_activos = v.boolean("soloActivos", "Solo activos", default=True)
+        id_citacion = v.integer("ID_Citacion", "Citación", min_val=1)
+
+        raw_canales = data.get("canales") or ["whatsapp", "email"]
+        if isinstance(raw_canales, str):
+            raw_canales = [raw_canales]
+        if not isinstance(raw_canales, list) or not raw_canales:
+            v.add_error("canales", "Debe seleccionar al menos un canal de envío.")
+            canales = []
+        else:
+            canales = []
+            for c in raw_canales:
+                cn = str(c).strip().lower()
+                if cn not in CANALES_VALIDOS:
+                    v.add_error("canales", f"Canal inválido: '{c}'. Use 'whatsapp' o 'email'.")
+                    break
+                canales.append(cn)
+
+        def _parse_id_list(key):
+            raw = data.get(key) or []
+            if not isinstance(raw, list):
+                v.add_error(key, f"'{key}' debe ser una lista de IDs.")
+                return []
+            out = []
+            for x in raw:
+                try:
+                    n = int(x)
+                    if n < 1:
+                        raise ValueError()
+                    out.append(n)
+                except (ValueError, TypeError):
+                    v.add_error(key, f"Todos los valores de '{key}' deben ser enteros positivos.")
+                    return []
+            return out
+
+        usuario_ids = _parse_id_list("usuarioIds")
+        consejero_ids = _parse_id_list("consejeroIds")
+        v.raise_if_errors()
 
         destinatarios = []
         if usuario_ids:
@@ -62,7 +94,6 @@ def enviar_notificaciones():
                 tuple(consejero_ids),
             )
         else:
-            # Por defecto, todos los consejeros activos (sin licencia si solo_activos=True)
             rows = query(
                 "SELECT u.*, c.ID_Consejero FROM consejero c JOIN usuario u ON u.ID_Usuario = c.ID_Usuario WHERE u.estado = 'Activo'"
             )
@@ -91,6 +122,8 @@ def enviar_notificaciones():
             "mensaje": f"Se procesaron {len(resultados)} envíos en {len(destinatarios)} destinatario(s).",
             "resultados": resultados,
         }), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al enviar notificaciones: {str(e)}"}), 500
 
@@ -99,27 +132,32 @@ def enviar_notificaciones():
 def crear_notificacion():
     try:
         data = request.get_json(silent=True) or {}
-        contenido = (data.get("contenido") or data.get("mensaje") or "").strip()
-        if not contenido:
-            return jsonify({"error": "El contenido es obligatorio"}), 400
+        norm = dict(data)
+        if "contenido" not in norm and "mensaje" in norm:
+            norm["contenido"] = norm["mensaje"]
+
+        v = FieldValidator(norm)
+        contenido = v.string("contenido", "Contenido", required=True, min_len=3, max_len=2000)
+        asunto = v.string("asunto", "Asunto", max_len=200, default="Notificación UTN-FRT")
+        destinatario = v.string("destinatario", "Destinatario", max_len=150)
+        canal = v.string("canal", "Canal", max_len=50, default="WhatsApp")
+        proveedor = v.string("proveedor", "Proveedor", max_len=50, default="manual")
+        estado = v.string("estado", "Estado", max_len=50, default="Enviada")
+        fecha_envio = v.iso_date("fechaEnvio", "Fecha de envío", default=date.today().isoformat())
+        id_citacion = v.integer("ID_Citacion", "Citación", min_val=1)
+        id_usuario = v.integer("ID_Usuario", "Usuario", min_val=1)
+        v.raise_if_errors()
+
         nid = execute(
             """
             INSERT INTO notificacion (ID_Citacion, ID_Usuario, destinatario, asunto, contenido, fechaEnvio, canal, proveedor, estado)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
-            (
-                data.get("ID_Citacion"),
-                data.get("ID_Usuario"),
-                data.get("destinatario"),
-                data.get("asunto") or "Notificación UTN-FRT",
-                contenido,
-                data.get("fechaEnvio") or date.today().isoformat(),
-                data.get("canal") or "WhatsApp",
-                data.get("proveedor") or "manual",
-                data.get("estado") or "Enviada",
-            ),
+            (id_citacion, id_usuario, destinatario, asunto, contenido, fecha_envio, canal, proveedor, estado),
         )
         return jsonify({"mensaje": "Notificación registrada", "ID_Notificacion": nid}), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al crear notificación: {str(e)}"}), 500
 
@@ -127,7 +165,7 @@ def crear_notificacion():
 @token_required
 def obtener_notificaciones():
     try:
-        canal = (request.args.get("canal") or "").strip()
+        canal = (request.args.get("canal") or "").strip()[:50]
         sql = """
             SELECT n.*, u.nombre AS usuario_nombre, u.apellido AS usuario_apellido, u.mail AS usuario_mail, u.celular AS usuario_celular
             FROM notificacion n
@@ -166,9 +204,15 @@ def actualizar_notificacion(id):
     if not existente:
         return jsonify({"error": "Notificación no encontrada"}), 404
     data = request.get_json(silent=True) or {}
+    v = FieldValidator(data)
+    contenido = v.string("contenido", "Contenido", required=True, min_len=3, max_len=2000) if "contenido" in data else existente["contenido"]
+    estado = v.string("estado", "Estado", max_len=50) if "estado" in data else existente["estado"]
+    canal = v.string("canal", "Canal", max_len=50) if "canal" in data else existente["canal"]
+    v.raise_if_errors()
+
     execute(
         "UPDATE notificacion SET contenido = %s, estado = %s, canal = %s WHERE ID_Notificacion = %s",
-        (data.get("contenido", existente["contenido"]), data.get("estado", existente["estado"]), data.get("canal", existente["canal"]), id),
+        (contenido, estado, canal, id),
     )
     return obtener_notificacion_por_id(id)
 

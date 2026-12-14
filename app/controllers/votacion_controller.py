@@ -7,6 +7,7 @@ from app.services.consejo_rules_service import (
     consejero_en_licencia,
     registrar_historial_expediente,
 )
+from app.services.validation_service import FieldValidator, ValidationError, parse_query_int
 
 
 def _sesion_de_tema(id_tema: int):
@@ -49,31 +50,36 @@ def _calcular_resumen_tema(id_tema: int) -> dict:
 @roles_required("administrador", "director", "secretaria", "consejero")
 def crear_votacion():
     try:
-        data = request.get_json(silent=True) or {}
-        id_tema = data.get("ID_Tema")
-        id_consejero = data.get("ID_Consejero")
-        voto = (data.get("voto") or "").strip().lower()
-        fecha = data.get("fecha") or date.today().isoformat()
+        v = FieldValidator(request.get_json(silent=True) or {})
+        id_tema = v.integer("ID_Tema", "Tema", required=True, min_val=1)
+        id_consejero = v.integer("ID_Consejero", "Consejero", min_val=1)
+        id_reunion_in = v.integer("ID_Reunion", "Reunión", min_val=1)
+        voto = v.enum("voto", "Sentido del voto", ("favor", "contra", "abstencion"), required=True, case_insensitive=True)
+        fecha = v.iso_date("fecha", "Fecha", default=date.today().isoformat())
+        v.raise_if_errors()
 
-        # Si vota un consejero desde su sesion sin enviar ID_Consejero, lo deducimos de su usuario
-        if not id_consejero and g.current_user.get("rol") == "consejero":
+        # Seguridad RF-VOT-01: un usuario con rol 'consejero' SOLO puede emitir su propio voto
+        if (g.current_user.get("rol") or "").lower() == "consejero":
             c_prop = query("SELECT ID_Consejero FROM consejero WHERE ID_Usuario = %s", (g.current_user["ID_Usuario"],), one=True)
-            if c_prop:
-                id_consejero = c_prop["ID_Consejero"]
+            if not c_prop:
+                return jsonify({"error": "Su usuario no está vinculado a un perfil de consejero habilitado."}), 403
+            if id_consejero and int(id_consejero) != int(c_prop["ID_Consejero"]):
+                return jsonify({"error": "Un consejero no puede emitir votos en nombre de otro consejero."}), 403
+            id_consejero = c_prop["ID_Consejero"]
 
-        if not id_tema or not id_consejero or voto not in ("favor", "contra", "abstencion"):
-            return jsonify({"error": "ID_Tema, ID_Consejero y voto ('favor'|'contra'|'abstencion') son obligatorios."}), 400
+        if not id_consejero:
+            return jsonify({"error": "Debe seleccionar un consejero para registrar el voto.", "campos": {"ID_Consejero": "Obligatorio."}}), 400
 
         tema = query("SELECT * FROM tema WHERE ID_Tema = %s", (id_tema,), one=True)
         if not tema:
             return jsonify({"error": "Tema no encontrado."}), 404
 
-        reunion = _sesion_de_tema(int(id_tema))
-        id_reunion = data.get("ID_Reunion") or (reunion.get("ID_Reunion") if reunion else None)
+        reunion = _sesion_de_tema(id_tema)
+        id_reunion = id_reunion_in or (reunion.get("ID_Reunion") if reunion else None)
         if reunion and reunion.get("estado") == "Cerrada":
             return jsonify({"error": "La reunión está cerrada; no se pueden emitir ni modificar votos."}), 409
 
-        # Verificar habilitacion y presencia del consejero
+        # Verificar habilitación y presencia del consejero (RF-VOT-01 / Art. 32)
         cons = query(
             "SELECT c.*, u.estado FROM consejero c JOIN usuario u ON u.ID_Usuario = c.ID_Usuario WHERE c.ID_Consejero = %s",
             (id_consejero,),
@@ -81,13 +87,15 @@ def crear_votacion():
         )
         if not cons:
             return jsonify({"error": "Consejero no encontrado."}), 404
-        if cons.get("estado") != "Activo" or consejero_en_licencia(int(id_consejero)):
+        if cons.get("estado") != "Activo" or consejero_en_licencia(id_consejero):
             return jsonify({"error": "Solo consejeros activos sin licencia pueden votar."}), 403
 
         if id_reunion:
             asist_reunion = query("SELECT ID_Asistencia, estado FROM asistencia WHERE ID_Reunion = %s AND ID_Consejero = %s", (id_reunion, id_consejero), one=True)
-            if asist_reunion and asist_reunion.get("estado") != "presente":
-                return jsonify({"error": "El consejero figura ausente en la reunión; solo pueden votar consejeros presentes (RF-VOT-01)."}), 403
+            if not asist_reunion or asist_reunion.get("estado") != "presente":
+                return jsonify({
+                    "error": "Solo pueden votar consejeros registrados como 'presente' en la sesión (RF-VOT-01). Registre la asistencia primero."
+                }), 403
 
         ya = query("SELECT * FROM votacion WHERE ID_Consejero = %s AND ID_Tema = %s", (id_consejero, id_tema), one=True)
         if ya:
@@ -106,9 +114,11 @@ def crear_votacion():
             )
             msg = "Voto registrado correctamente"
 
-        resumen = _calcular_resumen_tema(int(id_tema))
+        resumen = _calcular_resumen_tema(id_tema)
         registrar_auditoria("REGISTRAR_VOTO", "votacion", vid, {"ID_Tema": id_tema, "ID_Consejero": id_consejero, "voto": voto})
         return jsonify({"mensaje": msg, "ID_Votacion": vid, "resumen": resumen}), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al registrar votación: {str(e)}"}), 500
 
@@ -116,7 +126,7 @@ def crear_votacion():
 @roles_required("administrador", "director", "secretaria")
 def cerrar_votacion_tema(id_tema):
     """
-    RF-VOT-02 / RF-VOT-04 / RF-DISP-01:
+    RF-VOT-02 / RF-VOT-04 / RF-DISP-01 / RF-DISP-08:
     Calcula mayoría simple, guarda resultado en tema, actualiza expediente vinculado y genera Disposición borrador si se aprueba.
     """
     try:
@@ -158,7 +168,7 @@ def cerrar_votacion_tema(id_tema):
                         usuario=g.current_user,
                     )
 
-        # RF-DISP-01: Generar disposicion en Borrador si se aprobó
+        # RF-DISP-01 / RF-DISP-08: Disposición en Borrador con numeración correlativa independiente por tipo y año
         id_disp = None
         if resultado == "Aprobado":
             reunion = _sesion_de_tema(int(id_tema))
@@ -167,7 +177,11 @@ def cerrar_votacion_tema(id_tema):
                 acta = query("SELECT ID_Acta FROM acta WHERE ID_Reunion = %s LIMIT 1", (reunion["ID_Reunion"],), one=True)
                 id_acta = acta["ID_Acta"] if acta else None
             anio = date.today().year
-            max_d = query("SELECT COALESCE(MAX(numero), 0) AS mx FROM disposicion WHERE anio = %s", (anio,), one=True)
+            max_d = query(
+                "SELECT COALESCE(MAX(numero), 0) AS mx FROM disposicion WHERE anio = %s AND tipo = 'Consejo'",
+                (anio,),
+                one=True,
+            )
             next_num = int((max_d or {}).get("mx") or 0) + 1
             id_disp = execute(
                 """
@@ -198,8 +212,8 @@ def cerrar_votacion_tema(id_tema):
 @token_required
 def obtener_votaciones():
     try:
-        id_tema = request.args.get("ID_Tema")
-        id_reunion = request.args.get("ID_Reunion")
+        id_tema = parse_query_int(request.args.get("ID_Tema"), "ID_Tema", min_val=1)
+        id_reunion = parse_query_int(request.args.get("ID_Reunion"), "ID_Reunion", min_val=1)
         sql = """
             SELECT v.*, u.nombre, u.apellido, u.claustro, t.descripcion AS tema_descripcion, t.resultadoVotacion
             FROM votacion v
@@ -222,6 +236,8 @@ def obtener_votaciones():
                 r["fecha"] = str(r["fecha"])
             r["cerrada"] = bool(r.get("cerrada"))
         return jsonify(rows), 200
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al obtener votaciones: {str(e)}"}), 500
 
@@ -261,10 +277,10 @@ def actualizar_votacion(id):
     if reunion and reunion.get("estado") == "Cerrada":
         return jsonify({"error": "No se puede modificar el voto porque la sesión está cerrada."}), 409
 
-    data = request.get_json(silent=True) or {}
-    voto = (data.get("voto") or existente["voto"]).strip().lower()
-    if voto not in ("favor", "contra", "abstencion"):
-        return jsonify({"error": "Voto inválido"}), 400
+    v = FieldValidator(request.get_json(silent=True) or {})
+    voto = v.enum("voto", "Sentido del voto", ("favor", "contra", "abstencion"), default=existente["voto"], case_insensitive=True)
+    v.raise_if_errors()
+
     execute(
         "UPDATE votacion SET voto = %s, modificadaPor = %s, fechaModificacion = %s WHERE ID_Votacion = %s",
         (voto, g.current_user["ID_Usuario"], datetime.now().strftime("%Y-%m-%d %H:%M:%S"), id),
@@ -281,6 +297,9 @@ def eliminar_votacion(id):
     reunion = _sesion_de_tema(existente["ID_Tema"])
     if reunion and reunion.get("estado") == "Cerrada":
         return jsonify({"error": "No se puede eliminar un voto de una sesión ya cerrada (RF-VOT-03)."}), 409
+
+    body = request.get_json(silent=True) or {}
+    motivo = (body.get("motivo") or request.args.get("motivo") or "Eliminación de voto previa al cierre").strip()[:255]
     execute("DELETE FROM votacion WHERE ID_Votacion = %s", (id,))
-    registrar_auditoria("ELIMINAR_VOTO", "votacion", id, f"Tema {existente['ID_Tema']}")
+    registrar_auditoria("ELIMINAR_VOTO", "votacion", id, {"ID_Tema": existente["ID_Tema"], "motivo": motivo})
     return jsonify({"mensaje": "Voto eliminado correctamente"}), 200

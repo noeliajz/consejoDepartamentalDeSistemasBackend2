@@ -7,6 +7,8 @@ from flask_cors import CORS
 load_dotenv()
 
 from app.config.db import query
+from app.services.openapi_service import build_openapi_template
+from app.services.validation_service import ValidationError
 from app.routes.acta_proclamacion_routes import acta_proclamacion_bp
 from app.routes.acta_reunion_routes import acta_reunion_bp
 from app.routes.asistencia_routes import asistencia_bp
@@ -34,6 +36,8 @@ from app.routes.votacion_routes import votacion_bp
 
 def create_app():
     app = Flask(__name__)
+    # Límite global de carga (11 MB para permitir adjuntos de hasta 10 MB + overhead multipart)
+    app.config["MAX_CONTENT_LENGTH"] = 11 * 1024 * 1024
 
     origins_raw = os.getenv(
         "CORS_ORIGINS",
@@ -42,13 +46,30 @@ def create_app():
     origins = [o.strip() for o in origins_raw.split(",") if o.strip()]
     CORS(app, resources={r"/api/*": {"origins": origins}}, supports_credentials=True)
 
+    @app.errorhandler(ValidationError)
+    def handle_validation_error(err):
+        return err.to_response()
+
+    @app.errorhandler(413)
+    def handle_file_too_large(_err):
+        return jsonify({
+            "error": "El archivo enviado supera el tamaño máximo permitido de 10 MB (RF-EXP-11). Comprimilo antes de volver a subirlo.",
+            "campos": {"file": "Tamaño máximo permitido: 10 MB."},
+        }), 413
+
+    @app.after_request
+    def add_security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return response
+
     app.config["SWAGGER"] = {
         "title": "API Consejo Departamental de Sistemas — UTN FRT",
         "uiversion": 3,
         "description": "Documentación OpenAPI del Sistema de Gestión del Consejo Departamental de Ingeniería en Sistemas de Información (UTN Facultad Regional Tucumán).",
-        "version": "2.0.0",
+        "version": "2.1.0",
     }
-    Swagger(app)
 
     @app.route("/")
     def home():
@@ -62,24 +83,24 @@ def create_app():
     def public_summary():
         """Portal público institucional (sin exponer datos personales ni sensibles)."""
         try:
-            tot_exp = query("SELECT COUNT(*) AS c FROM expediente", one=True)["c"]
-            tot_reu = query("SELECT COUNT(*) AS c FROM reunion", one=True)["c"]
-            tot_act = query("SELECT COUNT(*) AS c FROM acta WHERE estado = 1", one=True)["c"]
-            tot_disp = query("SELECT COUNT(*) AS c FROM disposicion", one=True)["c"]
+            tot_exp = query("SELECT COUNT(*) AS c FROM expediente WHERE COALESCE(eliminado, 0) = 0", one=True)["c"]
+            tot_reu = query("SELECT COUNT(*) AS c FROM reunion WHERE COALESCE(eliminado, 0) = 0", one=True)["c"]
+            tot_act = query("SELECT COUNT(*) AS c FROM acta WHERE estado = 1 AND COALESCE(eliminado, 0) = 0", one=True)["c"]
+            tot_disp = query("SELECT COUNT(*) AS c FROM disposicion WHERE COALESCE(eliminado, 0) = 0", one=True)["c"]
             ult_exp = query(
-                "SELECT ID_Expediente, numeroExpediente, descripcion, categoria, estado, fechaCreacion FROM expediente ORDER BY ID_Expediente DESC LIMIT 5"
+                "SELECT ID_Expediente, numeroExpediente, descripcion, categoria, estado, fechaCreacion FROM expediente WHERE COALESCE(eliminado, 0) = 0 ORDER BY ID_Expediente DESC LIMIT 5"
             )
             for e in ult_exp:
                 if e.get("fechaCreacion"):
                     e["fechaCreacion"] = str(e["fechaCreacion"])
             ult_actas = query(
-                "SELECT ID_Acta, numeroActa, fechaAprobacion, estadoTexto FROM acta WHERE estado = 1 ORDER BY ID_Acta DESC LIMIT 5"
+                "SELECT ID_Acta, numeroActa, fechaAprobacion, estadoTexto FROM acta WHERE estado = 1 AND COALESCE(eliminado, 0) = 0 ORDER BY ID_Acta DESC LIMIT 5"
             )
             for a in ult_actas:
                 if a.get("fechaAprobacion"):
                     a["fechaAprobacion"] = str(a["fechaAprobacion"])
             prox = query(
-                "SELECT ID_Reunion, tipo, subtipo, fecha, lugar, estado FROM reunion ORDER BY fecha DESC LIMIT 3"
+                "SELECT ID_Reunion, tipo, subtipo, fecha, horaProgramada, lugar, estado FROM reunion WHERE COALESCE(eliminado, 0) = 0 ORDER BY fecha DESC LIMIT 3"
             )
             for r in prox:
                 if r.get("fecha"):
@@ -124,6 +145,9 @@ def create_app():
         sistema_bp,
     ):
         app.register_blueprint(bp, url_prefix="/api")
+
+    # RNF-COMP-05: Inicializar Swagger/OpenAPI luego de registrar todos los blueprints
+    Swagger(app, template=build_openapi_template(app))
 
     return app
 
