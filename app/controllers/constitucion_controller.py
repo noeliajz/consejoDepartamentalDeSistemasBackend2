@@ -2,6 +2,7 @@ from flask import jsonify, request
 from app.config.db import execute, query
 from app.services.audit_service import obtener_parametro, registrar_auditoria
 from app.services.auth_service import roles_required, token_required
+from app.services.validation_service import FieldValidator, ValidationError
 
 
 def _validar_composicion(id_constitucion: int) -> dict:
@@ -46,23 +47,41 @@ def _validar_composicion(id_constitucion: int) -> dict:
 def crear_constitucion():
     try:
         data = request.get_json(silent=True) or {}
-        fecha_inicio = data.get("fechaInicio")
-        fecha_fin = data.get("fechaFin")
-        descripcion = (data.get("descripcion") or "").strip()
-        if not fecha_inicio or not descripcion:
-            return jsonify({"error": "fechaInicio y descripcion son obligatorios."}), 400
-        if fecha_fin and fecha_inicio > fecha_fin:
-            return jsonify({"error": "fechaInicio no puede ser mayor que fechaFin."}), 400
+        v = FieldValidator(data)
+        fecha_inicio = v.iso_date("fechaInicio", "Fecha de inicio", required=True)
+        fecha_fin = v.iso_date("fechaFin", "Fecha de fin")
+        descripcion = v.string("descripcion", "Descripción", required=True, min_len=3, max_len=255)
+        cerrar_anteriores = v.boolean("cerrarAnteriores", "Cerrar anteriores", default=True)
+        v.date_order("fechaInicio", fecha_inicio, "fechaFin", fecha_fin, "La fecha de fin no puede ser anterior a la fecha de inicio.")
 
-        if data.get("cerrarAnteriores", True):
+        raw_uids = data.get("usuarioIds") or []
+        if not isinstance(raw_uids, list):
+            v.add_error("usuarioIds", "usuarioIds debe ser una lista de IDs numéricos.")
+        else:
+            usuario_ids = []
+            seen = set()
+            for uid in raw_uids:
+                try:
+                    n = int(uid)
+                    if n < 1:
+                        raise ValueError()
+                except (ValueError, TypeError):
+                    v.add_error("usuarioIds", "Todos los IDs de usuario deben ser enteros positivos.")
+                    break
+                if n in seen:
+                    v.add_error("usuarioIds", "No se pueden incluir miembros duplicados en la constitución (CU-12).")
+                    break
+                seen.add(n)
+                usuario_ids.append(n)
+        v.raise_if_errors()
+
+        if cerrar_anteriores:
             execute("UPDATE constitucion SET estado = 'Cerrada' WHERE estado = 'Activa'")
 
         cid = execute(
             "INSERT INTO constitucion (fechaInicio, fechaFin, descripcion, estado) VALUES (%s, %s, %s, 'Activa')",
             (fecha_inicio, fecha_fin, descripcion),
         )
-        # Asociar miembros iniciales si se envian usuarioIds
-        usuario_ids = data.get("usuarioIds") or []
         for uid in usuario_ids:
             ya = query("SELECT ID_Consejero FROM consejero WHERE ID_Usuario = %s", (uid,), one=True)
             if ya:
@@ -80,6 +99,8 @@ def crear_constitucion():
         res = query("SELECT * FROM constitucion WHERE ID_Constitucion = %s", (cid,), one=True)
         res["validacion_composicion"] = _validar_composicion(cid)
         return jsonify({"mensaje": "Constitución registrada correctamente", "constitucion": res}), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al crear constitución: {str(e)}"}), 500
 
@@ -114,18 +135,38 @@ def actualizar_constitucion(id):
         if not existente:
             return jsonify({"error": "Constitución no encontrada"}), 404
         data = request.get_json(silent=True) or {}
+        v = FieldValidator(data)
+        fecha_inicio = (
+            v.iso_date("fechaInicio", "Fecha de inicio", required=True)
+            if "fechaInicio" in data
+            else str(existente["fechaInicio"])
+        )
+        fecha_fin = (
+            v.iso_date("fechaFin", "Fecha de fin")
+            if "fechaFin" in data
+            else (str(existente["fechaFin"]) if existente.get("fechaFin") else None)
+        )
+        descripcion = (
+            v.string("descripcion", "Descripción", required=True, min_len=3, max_len=255)
+            if "descripcion" in data
+            else existente["descripcion"]
+        )
+        estado = (
+            v.enum("estado", "Estado", ("Activa", "Cerrada"), required=True)
+            if "estado" in data
+            else existente.get("estado", "Activa")
+        )
+        v.date_order("fechaInicio", fecha_inicio, "fechaFin", fecha_fin)
+        v.raise_if_errors()
+
         execute(
             "UPDATE constitucion SET fechaInicio = %s, fechaFin = %s, descripcion = %s, estado = %s WHERE ID_Constitucion = %s",
-            (
-                data.get("fechaInicio", existente["fechaInicio"]),
-                data.get("fechaFin", existente["fechaFin"]),
-                data.get("descripcion", existente["descripcion"]),
-                data.get("estado", existente.get("estado", "Activa")),
-                id,
-            ),
+            (fecha_inicio, fecha_fin, descripcion, estado, id),
         )
-        registrar_auditoria("ACTUALIZAR_CONSTITUCION", "constitucion", id, data)
+        registrar_auditoria("ACTUALIZAR_CONSTITUCION", "constitucion", id, {"descripcion": descripcion, "estado": estado})
         return obtener_constitucion_por_id(id)
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al actualizar constitución: {str(e)}"}), 500
 

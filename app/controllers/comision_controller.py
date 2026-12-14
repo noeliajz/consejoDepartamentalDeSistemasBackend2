@@ -2,22 +2,25 @@ from flask import jsonify, request
 from app.config.db import execute, query
 from app.services.audit_service import registrar_auditoria
 from app.services.auth_service import roles_required, token_required
+from app.services.validation_service import FieldValidator, ValidationError
 
 
 @roles_required("administrador", "director", "secretaria")
 def crear_comision():
     try:
-        data = request.get_json(silent=True) or {}
-        nombre = (data.get("nombre") or "").strip()
-        descripcion = (data.get("descripcion") or "").strip()
-        if not nombre:
-            return jsonify({"error": "El nombre de la comisión es obligatorio."}), 400
+        v = FieldValidator(request.get_json(silent=True) or {})
+        nombre = v.string("nombre", "Nombre de la comisión", required=True, min_len=3, max_len=150)
+        descripcion = v.string("descripcion", "Descripción", max_len=255, default="")
+        v.raise_if_errors()
+
         cid = execute(
             "INSERT INTO comision (nombre, descripcion) VALUES (%s, %s)",
             (nombre, descripcion),
         )
         registrar_auditoria("CREAR_COMISION", "comision", cid, nombre)
         return jsonify({"mensaje": "Comisión creada correctamente", "comision": query("SELECT * FROM comision WHERE ID_Comision = %s", (cid,), one=True)}), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al crear comisión: {str(e)}"}), 500
 
@@ -76,12 +79,19 @@ def actualizar_comision(id):
         if not existente:
             return jsonify({"error": "Comisión no encontrada"}), 404
         data = request.get_json(silent=True) or {}
+        v = FieldValidator(data)
+        nombre = v.string("nombre", "Nombre de la comisión", required=True, min_len=3, max_len=150) if "nombre" in data else existente["nombre"]
+        descripcion = v.string("descripcion", "Descripción", max_len=255, default="") if "descripcion" in data else existente["descripcion"]
+        v.raise_if_errors()
+
         execute(
             "UPDATE comision SET nombre = %s, descripcion = %s WHERE ID_Comision = %s",
-            (data.get("nombre", existente["nombre"]), data.get("descripcion", existente["descripcion"]), id),
+            (nombre, descripcion, id),
         )
-        registrar_auditoria("ACTUALIZAR_COMISION", "comision", id, data)
+        registrar_auditoria("ACTUALIZAR_COMISION", "comision", id, {"nombre": nombre})
         return obtener_comision_por_id(id)
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al actualizar comisión: {str(e)}"}), 500
 

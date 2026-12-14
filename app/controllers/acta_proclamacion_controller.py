@@ -1,22 +1,22 @@
-from flask import Blueprint, Response, jsonify, request
+from flask import Response, jsonify, request
 from app.config.db import execute, query
 from app.services.audit_service import registrar_auditoria
 from app.services.auth_service import roles_required, token_required
 from app.services.pdf_excel_service import UTNPDF, _safe_text
+from app.services.validation_service import FieldValidator, ValidationError
 
 
 @roles_required("administrador", "director", "secretaria")
 def crear_acta_proclamacion():
     try:
-        data = request.get_json(silent=True) or {}
-        id_const = data.get("ID_Constitucion")
-        numero_acta = data.get("numeroActa")
-        fecha = data.get("fecha")
-        informe = data.get("informe") or ""
-        aprobado = 1 if data.get("aprobado") else 0
+        v = FieldValidator(request.get_json(silent=True) or {})
+        id_const = v.integer("ID_Constitucion", "Constitución", required=True, min_val=1)
+        numero_acta = v.integer("numeroActa", "Número de acta", required=True, min_val=1, max_val=99999999)
+        fecha = v.iso_date("fecha", "Fecha", required=True)
+        informe = v.string("informe", "Informe / nómina", max_len=255, default="")
+        aprobado = 1 if v.boolean("aprobado", "Aprobado", default=False) else 0
+        v.raise_if_errors()
 
-        if not id_const or not numero_acta or not fecha:
-            return jsonify({"error": "ID_Constitucion, numeroActa y fecha son obligatorios."}), 400
         if not query("SELECT ID_Constitucion FROM constitucion WHERE ID_Constitucion = %s", (id_const,), one=True):
             return jsonify({"error": "La constitución indicada no existe."}), 404
 
@@ -29,6 +29,8 @@ def crear_acta_proclamacion():
         )
         registrar_auditoria("CREAR_ACTA_PROCLAMACION", "actadeproclamacion", aid, f"Acta Proclamación {numero_acta}")
         return jsonify({"mensaje": "Acta de proclamación creada correctamente", "ID_ActaProclamacion": aid}), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al crear acta de proclamación: {str(e)}"}), 500
 
@@ -67,23 +69,26 @@ def actualizar_acta_proclamacion(id):
         if not existente:
             return jsonify({"error": "Acta de proclamación no encontrada"}), 404
         data = request.get_json(silent=True) or {}
+        v = FieldValidator(data)
+        id_const = v.integer("ID_Constitucion", "Constitución", min_val=1, default=existente["ID_Constitucion"]) if "ID_Constitucion" in data else existente["ID_Constitucion"]
+        numero_acta = v.integer("numeroActa", "Número de acta", min_val=1, max_val=99999999, default=existente["numeroActa"]) if "numeroActa" in data else existente["numeroActa"]
+        fecha = v.iso_date("fecha", "Fecha", required=True) if "fecha" in data else existente["fecha"]
+        informe = v.string("informe", "Informe", max_len=255, default="") if "informe" in data else existente["informe"]
+        aprobado = (1 if v.boolean("aprobado", "Aprobado", default=bool(existente["aprobado"])) else 0) if "aprobado" in data else existente["aprobado"]
+        v.raise_if_errors()
+
         execute(
             """
             UPDATE actadeproclamacion
             SET ID_Constitucion = %s, numeroActa = %s, fecha = %s, informe = %s, aprobado = %s
             WHERE ID_ActaProclamacion = %s
             """,
-            (
-                data.get("ID_Constitucion", existente["ID_Constitucion"]),
-                data.get("numeroActa", existente["numeroActa"]),
-                data.get("fecha", existente["fecha"]),
-                data.get("informe", existente["informe"]),
-                1 if data.get("aprobado", existente["aprobado"]) else 0,
-                id,
-            ),
+            (id_const, numero_acta, fecha, informe, aprobado, id),
         )
-        registrar_auditoria("ACTUALIZAR_ACTA_PROCLAMACION", "actadeproclamacion", id, data)
+        registrar_auditoria("ACTUALIZAR_ACTA_PROCLAMACION", "actadeproclamacion", id, {"numeroActa": numero_acta})
         return obtener_acta_proclamacion_por_id(id)
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al actualizar acta de proclamación: {str(e)}"}), 500
 
@@ -118,12 +123,12 @@ def descargar_pdf_proclamacion(id):
     pdf = UTNPDF(f"Acta de Proclamación N° {row['numeroActa']}")
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 13)
-    pdf.cell(0, 8, _safe_text(f"ACTA DE PROCLAMACIÓN N° {row['numeroActa']}"), ln=True)
+    pdf.line_cell(8, f"ACTA DE PROCLAMACIÓN N° {row['numeroActa']}")
     pdf.set_font("Helvetica", "", 10)
-    pdf.cell(0, 6, _safe_text(f"Fecha: {row['fecha']} | Aprobada: {'Sí' if row['aprobado'] else 'No'}"), ln=True)
-    pdf.cell(0, 6, _safe_text(f"Constitución: {row.get('constitucion_descripcion') or row['ID_Constitucion']}"), ln=True)
+    pdf.line_cell(6, f"Fecha: {row['fecha']} | Aprobada: {'Sí' if row['aprobado'] else 'No'}")
+    pdf.line_cell(6, f"Constitución: {row.get('constitucion_descripcion') or row['ID_Constitucion']}")
     pdf.ln(4)
-    pdf.multi_cell(0, 6, _safe_text(row.get("informe") or "Sin informe."))
+    pdf.body_multi(6, row.get("informe") or "Sin informe.")
     pdf_bytes = bytes(pdf.output())
     return Response(
         pdf_bytes,

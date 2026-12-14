@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from flask import Response, g, jsonify, request
 from app.config.db import execute, query
 from app.services.audit_service import registrar_auditoria
@@ -9,10 +9,24 @@ from app.services.drive_service import (
     save_local_file,
     upload_to_drive_or_local,
 )
+from app.services.notification_service import registrar_y_enviar_notificacion
 from app.services.pdf_excel_service import (
     generar_excel_bytes,
     generar_pdf_trazabilidad,
 )
+from app.services.validation_service import (
+    DNI_LEGAJO_RE,
+    EXP_NUM_RE,
+    FieldValidator,
+    ValidationError,
+    parse_query_date,
+    parse_query_int,
+    validar_archivo_subido,
+)
+
+CATEGORIAS_EXP = ("docente", "estudiante", "otros")
+ESTADOS_EXP = ("Ingresado", "En Comisión", "Con Despacho", "Aprobado", "Rechazado", "Resuelto")
+TIPOS_ADJUNTO = ("inicial", "anexo_reingreso", "informe", "dictamen")
 
 
 def _enriquecer_expediente(row: dict) -> dict:
@@ -31,16 +45,53 @@ def _enriquecer_expediente(row: dict) -> dict:
 def crear_expediente():
     try:
         data = request.get_json(silent=True) or {}
-        descripcion = (data.get("descripcion") or "").strip()
-        categoria = (data.get("categoria") or "otros").strip().lower()
-        if categoria not in ("docente", "estudiante", "otros"):
-            categoria = "otros"
-        if not descripcion:
-            return jsonify({"error": "La descripción del expediente es obligatoria."}), 400
+        v = FieldValidator(data)
 
-        id_comision = data.get("ID_Comision") or None
-        estado_inicial = (data.get("estado") or ("En Comisión" if id_comision else "Ingresado")).strip()
-        fecha_creacion = data.get("fechaCreacion") or date.today().isoformat()
+        numero_exp = v.string(
+            "numeroExpediente",
+            "Número de expediente",
+            max_len=50,
+            pattern=EXP_NUM_RE,
+            pattern_msg="El número de expediente solo puede contener letras, números, '/', '-', '_' y puntos (o 'S/N').",
+            default="S/N",
+        )
+        tipo_tramite = v.string("tipoTramite", "Tipo de trámite", max_len=120)
+        solicitante = v.string("solicitante", "Solicitante", max_len=150)
+        dni_legajo = v.string(
+            "dniLegajo",
+            "DNI / Legajo",
+            max_len=50,
+            pattern=DNI_LEGAJO_RE,
+            pattern_msg="El DNI / Legajo contiene caracteres no válidos.",
+        )
+        descripcion = v.string("descripcion", "Descripción del trámite", required=True, min_len=5, max_len=5000)
+        categoria = v.enum("categoria", "Categoría", CATEGORIAS_EXP, default="otros", case_insensitive=True)
+        id_comision = v.integer("ID_Comision", "Comisión", min_val=1)
+        responsable = v.string("responsable", "Responsable de presentación", max_len=150)
+        fecha_creacion = v.iso_date("fechaCreacion", "Fecha de creación", default=date.today().isoformat())
+        fecha_ingreso = v.iso_date("fechaIngresoConsejo", "Fecha de ingreso al Consejo", default=fecha_creacion)
+        fecha_tratamiento = v.iso_date("fechaTratamiento", "Fecha de tratamiento")
+        fecha_salida = v.iso_date("fechaSalida", "Fecha de salida")
+        destino_salida = v.string("destinoSalida", "Destino de salida", max_len=150)
+        despacho = 1 if v.boolean("despacho", "Despacho", default=False) else 0
+        estado_inicial = v.enum(
+            "estado",
+            "Estado inicial",
+            ESTADOS_EXP,
+            default=("En Comisión" if id_comision else "Ingresado"),
+        )
+        v.date_order("fechaCreacion", fecha_creacion, "fechaSalida", fecha_salida, "La fecha de salida no puede ser anterior a la creación.")
+
+        # RF-EXP-02: responsable obligatorio (admite fallback a solicitante o usuario actual para compatibilidad API)
+        if not responsable:
+            responsable = solicitante or f"{g.current_user.get('nombre', '')} {g.current_user.get('apellido', '')}".strip()
+
+        v.raise_if_errors()
+
+        if id_comision:
+            com = query("SELECT ID_Comision, nombre FROM comision WHERE ID_Comision = %s", (id_comision,), one=True)
+            if not com:
+                return jsonify({"error": "La comisión seleccionada no existe."}), 404
 
         eid = execute(
             """
@@ -52,36 +103,38 @@ def crear_expediente():
             """,
             (
                 id_comision,
-                (data.get("numeroExpediente") or "S/N").strip(),
-                data.get("tipoTramite"),
-                data.get("solicitante"),
-                data.get("dniLegajo"),
+                numero_exp or "S/N",
+                tipo_tramite,
+                solicitante,
+                dni_legajo,
                 descripcion,
                 categoria,
-                1 if data.get("despacho") else 0,
+                despacho,
                 fecha_creacion,
-                data.get("responsable"),
+                responsable,
                 estado_inicial,
-                data.get("fechaIngresoConsejo") or fecha_creacion,
-                data.get("fechaTratamiento"),
-                data.get("fechaSalida"),
-                data.get("destinoSalida"),
+                fecha_ingreso or fecha_creacion,
+                fecha_tratamiento,
+                fecha_salida,
+                destino_salida,
             ),
         )
         registrar_historial_expediente(
             eid,
             None,
             estado_inicial,
-            motivo=f"Ingreso de expediente ({data.get('numeroExpediente') or 'S/N'})",
+            motivo=f"Ingreso de expediente ({numero_exp or 'S/N'})",
             usuario=g.current_user,
         )
-        registrar_auditoria("CREAR_EXPEDIENTE", "expediente", eid, {"numero": data.get("numeroExpediente"), "estado": estado_inicial})
+        registrar_auditoria("CREAR_EXPEDIENTE", "expediente", eid, {"numero": numero_exp, "estado": estado_inicial})
         row = query(
             "SELECT e.*, c.nombre AS comision_nombre FROM expediente e LEFT JOIN comision c ON c.ID_Comision = e.ID_Comision WHERE e.ID_Expediente = %s",
             (eid,),
             one=True,
         )
         return jsonify({"mensaje": "Expediente creado correctamente", "expediente": _enriquecer_expediente(row)}), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al crear expediente: {str(e)}"}), 500
 
@@ -89,18 +142,20 @@ def crear_expediente():
 @token_required
 def obtener_expedientes():
     try:
-        q_txt = (request.args.get("q") or "").strip().lower()
+        q_txt = (request.args.get("q") or "").strip().lower()[:150]
         estado = (request.args.get("estado") or "").strip()
         categoria = (request.args.get("categoria") or "").strip().lower()
-        id_com = request.args.get("ID_Comision")
-        desde = request.args.get("desde")
-        hasta = request.args.get("hasta")
+        id_com = parse_query_int(request.args.get("ID_Comision"), "ID_Comision", min_val=1)
+        desde = parse_query_date(request.args.get("desde"), "desde")
+        hasta = parse_query_date(request.args.get("hasta"), "hasta")
+        if desde and hasta and desde > hasta:
+            raise ValidationError("La fecha 'desde' no puede ser posterior a la fecha 'hasta'.")
 
         sql = """
             SELECT e.*, c.nombre AS comision_nombre
             FROM expediente e
             LEFT JOIN comision c ON c.ID_Comision = e.ID_Comision
-            WHERE 1=1
+            WHERE COALESCE(e.eliminado, 0) = 0
         """
         params = []
         if estado:
@@ -126,6 +181,8 @@ def obtener_expedientes():
 
         rows = [_enriquecer_expediente(r) for r in query(sql, tuple(params))]
         return jsonify(rows), 200
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al obtener expedientes: {str(e)}"}), 500
 
@@ -134,7 +191,7 @@ def obtener_expedientes():
 def obtener_expediente_por_id(id):
     try:
         row = query(
-            "SELECT e.*, c.nombre AS comision_nombre FROM expediente e LEFT JOIN comision c ON c.ID_Comision = e.ID_Comision WHERE e.ID_Expediente = %s",
+            "SELECT e.*, c.nombre AS comision_nombre FROM expediente e LEFT JOIN comision c ON c.ID_Comision = e.ID_Comision WHERE e.ID_Expediente = %s AND COALESCE(e.eliminado, 0) = 0",
             (id,),
             one=True,
         )
@@ -159,21 +216,64 @@ def actualizar_expediente(id):
         data = request.get_json(silent=True) or {}
         estado_actual = (existente.get("estado") or "").strip()
 
-        # RF-EXP-05: Un expediente Con Despacho / Aprobado / Resuelto no puede editarse libremente salvo cambio administrativo de salida/resolucion
+        # RF-EXP-05: Un expediente Con Despacho / Aprobado / Resuelto es solo lectura para datos de fondo
         if estado_actual in ("Con Despacho", "Aprobado", "Resuelto"):
-            campos_bloqueados = {"descripcion", "categoria", "tipoTramite", "solicitante", "dniLegajo"}
-            modificados = [k for k in campos_bloqueados if k in data and data[k] != existente.get(k)]
+            campos_bloqueados = {
+                "numeroExpediente",
+                "descripcion",
+                "categoria",
+                "tipoTramite",
+                "solicitante",
+                "dniLegajo",
+                "responsable",
+                "fechaCreacion",
+            }
+            modificados = [
+                k for k in campos_bloqueados
+                if k in data and str(data[k] or "").strip() != str(existente.get(k) or "").strip()
+            ]
             if modificados:
                 return jsonify({
-                    "error": f"El expediente está en estado '{estado_actual}' y es de solo lectura para datos de fondo.",
+                    "error": f"El expediente está en estado '{estado_actual}' y es de solo lectura para datos de fondo (RF-EXP-05).",
                     "campos_bloqueados": modificados,
                 }), 409
 
-        nuevo_estado = (data.get("estado") or existente["estado"]).strip()
-        nueva_com = data.get("ID_Comision", existente.get("ID_Comision"))
-        despacho = 1 if data.get("despacho", existente.get("despacho")) else 0
+        v = FieldValidator(data)
+        numero_exp = (
+            v.string("numeroExpediente", "Número de expediente", max_len=50, pattern=EXP_NUM_RE, default=existente.get("numeroExpediente") or "S/N")
+            if "numeroExpediente" in data
+            else (existente.get("numeroExpediente") or "S/N")
+        )
+        tipo_tramite = v.string("tipoTramite", "Tipo de trámite", max_len=120) if "tipoTramite" in data else existente.get("tipoTramite")
+        solicitante = v.string("solicitante", "Solicitante", max_len=150) if "solicitante" in data else existente.get("solicitante")
+        dni_legajo = v.string("dniLegajo", "DNI / Legajo", max_len=50, pattern=DNI_LEGAJO_RE) if "dniLegajo" in data else existente.get("dniLegajo")
+        descripcion = (
+            v.string("descripcion", "Descripción", required=True, min_len=5, max_len=5000)
+            if "descripcion" in data
+            else existente.get("descripcion")
+        )
+        categoria = (
+            v.enum("categoria", "Categoría", CATEGORIAS_EXP, required=True, case_insensitive=True)
+            if "categoria" in data
+            else existente.get("categoria")
+        )
+        responsable = v.string("responsable", "Responsable", max_len=150) if "responsable" in data else existente.get("responsable")
+        nuevo_estado = (
+            v.enum("estado", "Estado", ESTADOS_EXP, required=True)
+            if "estado" in data
+            else existente["estado"]
+        )
+        nueva_com = v.integer("ID_Comision", "Comisión", min_val=1) if "ID_Comision" in data else existente.get("ID_Comision")
+        fecha_creacion = v.iso_date("fechaCreacion", "Fecha de creación") if "fechaCreacion" in data else existente.get("fechaCreacion")
+        fecha_ingreso = v.iso_date("fechaIngresoConsejo", "Fecha ingreso Consejo") if "fechaIngresoConsejo" in data else existente.get("fechaIngresoConsejo")
+        fecha_tratamiento = v.iso_date("fechaTratamiento", "Fecha tratamiento") if "fechaTratamiento" in data else existente.get("fechaTratamiento")
+        fecha_salida = v.iso_date("fechaSalida", "Fecha salida") if "fechaSalida" in data else existente.get("fechaSalida")
+        destino_salida = v.string("destinoSalida", "Destino de salida", max_len=150) if "destinoSalida" in data else existente.get("destinoSalida")
+        motivo_cambio = v.string("motivoCambio", "Motivo del cambio", max_len=255, default="Actualización de expediente")
+        despacho = 1 if v.boolean("despacho", "Despacho", default=bool(existente.get("despacho"))) else 0
         if nuevo_estado == "Con Despacho":
             despacho = 1
+        v.raise_if_errors()
 
         execute(
             """
@@ -185,20 +285,20 @@ def actualizar_expediente(id):
             """,
             (
                 nueva_com,
-                data.get("numeroExpediente", existente.get("numeroExpediente") or "S/N"),
-                data.get("tipoTramite", existente.get("tipoTramite")),
-                data.get("solicitante", existente.get("solicitante")),
-                data.get("dniLegajo", existente.get("dniLegajo")),
-                data.get("descripcion", existente.get("descripcion")),
-                data.get("categoria", existente.get("categoria")),
+                numero_exp,
+                tipo_tramite,
+                solicitante,
+                dni_legajo,
+                descripcion,
+                categoria,
                 despacho,
-                data.get("fechaCreacion", existente.get("fechaCreacion")),
-                data.get("responsable", existente.get("responsable")),
+                fecha_creacion,
+                responsable,
                 nuevo_estado,
-                data.get("fechaIngresoConsejo", existente.get("fechaIngresoConsejo")),
-                data.get("fechaTratamiento", existente.get("fechaTratamiento")),
-                data.get("fechaSalida", existente.get("fechaSalida")),
-                data.get("destinoSalida", existente.get("destinoSalida")),
+                fecha_ingreso,
+                fecha_tratamiento,
+                fecha_salida,
+                destino_salida,
                 id,
             ),
         )
@@ -207,25 +307,28 @@ def actualizar_expediente(id):
                 id,
                 estado_actual,
                 nuevo_estado,
-                motivo=data.get("motivoCambio") or "Actualización de expediente",
+                motivo=motivo_cambio,
                 usuario=g.current_user,
             )
         registrar_auditoria("ACTUALIZAR_EXPEDIENTE", "expediente", id, {"estado": nuevo_estado})
         return obtener_expediente_por_id(id)
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al actualizar expediente: {str(e)}"}), 500
 
 
 @roles_required("administrador", "director", "secretaria")
 def asignar_comision_expediente(id):
+    """RF-EXP-06: Asigna expediente a una comisión, actualiza estado y notifica a los integrantes."""
     try:
         existente = query("SELECT * FROM expediente WHERE ID_Expediente = %s", (id,), one=True)
         if not existente:
             return jsonify({"error": "Expediente no encontrado"}), 404
-        data = request.get_json(silent=True) or {}
-        id_com = data.get("ID_Comision")
-        if not id_com:
-            return jsonify({"error": "ID_Comision es obligatorio"}), 400
+        v = FieldValidator(request.get_json(silent=True) or {})
+        id_com = v.integer("ID_Comision", "Comisión", required=True, min_val=1)
+        v.raise_if_errors()
+
         com = query("SELECT * FROM comision WHERE ID_Comision = %s", (id_com,), one=True)
         if not com:
             return jsonify({"error": "Comisión no encontrada"}), 404
@@ -239,27 +342,66 @@ def asignar_comision_expediente(id):
             motivo=f"Derivado a comisión: {com['nombre']}",
             usuario=g.current_user,
         )
-        registrar_auditoria("ASIGNAR_COMISION", "expediente", id, f"Comisión {com['nombre']}")
+
+        # Notificar a integrantes activos de la comisión asignada (RF-EXP-06)
+        integrantes = query(
+            """
+            SELECT u.*
+            FROM comisionconsejero cc
+            JOIN consejero c ON c.ID_Consejero = cc.ID_Consejero
+            JOIN usuario u ON u.ID_Usuario = c.ID_Usuario
+            WHERE cc.ID_Comision = %s AND u.estado = 'Activo'
+            """,
+            (id_com,),
+        )
+        num_exp = existente.get("numeroExpediente") or f"#{id}"
+        for miembro in integrantes:
+            registrar_y_enviar_notificacion(
+                miembro,
+                f"Nuevo expediente asignado a {com['nombre']} — UTN FRT",
+                f"Se derivó el expediente {num_exp} ('{(existente.get('descripcion') or '')[:140]}') a la comisión {com['nombre']} para su análisis y dictamen.",
+            )
+
+        registrar_auditoria("ASIGNAR_COMISION", "expediente", id, f"Comisión {com['nombre']} ({len(integrantes)} notificados)")
         return obtener_expediente_por_id(id)
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al asignar comisión: {str(e)}"}), 500
 
 
 @roles_required("administrador", "director", "secretaria")
 def reingresar_expediente(id):
-    """CU-11 / CU-16 / RF-EXP-04: Reingreso de expediente rechazado con nuevo informe/anexos."""
+    """CU-11 / CU-16 / RF-EXP-04: Reingreso de expediente rechazado con nomenclatura extendida [Num] - Informe N° X."""
     try:
         existente = query("SELECT * FROM expediente WHERE ID_Expediente = %s", (id,), one=True)
         if not existente:
             return jsonify({"error": "Expediente no encontrado"}), 404
         if (existente.get("estado") or "").lower() != "rechazado":
-            return jsonify({"error": "Solo pueden reingresarse expedientes en estado 'Rechazado'."}), 409
+            return jsonify({
+                "error": f"El expediente N° {existente.get('numeroExpediente') or id} no cumple la condición de estar Rechazado (estado actual: {existente.get('estado')})."
+            }), 409
 
         data = request.get_json(silent=True) or {}
-        motivo = (data.get("motivo") or data.get("anexoInforme") or "Reingreso con nueva documentación").strip()
-        nueva_com = data.get("ID_Comision", existente.get("ID_Comision"))
-        nuevo_estado = "En Comisión" if nueva_com else "Ingresado"
+        norm = dict(data)
+        if "motivo" not in norm and "anexoInforme" in norm:
+            norm["motivo"] = norm["anexoInforme"]
+        v = FieldValidator(norm)
+        motivo = v.string("motivo", "Motivo / informe de reingreso", required=True, min_len=5, max_len=1000)
+        nueva_com = v.integer("ID_Comision", "Comisión", min_val=1, default=existente.get("ID_Comision"))
+        v.raise_if_errors()
 
+        # Contar reingresos previos para nomenclatura extendida [Numero_de_Expediente] - Informe N° X (RF-EXP-04)
+        prev = query(
+            "SELECT COUNT(*) AS cnt FROM expediente_historial WHERE ID_Expediente = %s AND motivo LIKE 'Reingreso%%'",
+            (id,),
+            one=True,
+        )
+        nro_informe = int((prev or {}).get("cnt") or 0) + 1
+        num_original = existente.get("numeroExpediente") or f"EXP-{id}"
+        nomenclatura_ext = f"{num_original} - Informe N° {nro_informe}"
+
+        nuevo_estado = "En Comisión" if nueva_com else "Ingresado"
         execute(
             """
             UPDATE expediente
@@ -269,9 +411,25 @@ def reingresar_expediente(id):
             """,
             (nuevo_estado, nueva_com, date.today().isoformat(), id),
         )
-        registrar_historial_expediente(id, "Rechazado", nuevo_estado, motivo=f"Reingreso: {motivo}", usuario=g.current_user)
-        registrar_auditoria("REINGRESAR_EXPEDIENTE", "expediente", id, motivo)
-        return obtener_expediente_por_id(id)
+        registrar_historial_expediente(
+            id,
+            "Rechazado",
+            nuevo_estado,
+            motivo=f"Reingreso [{nomenclatura_ext}]: {motivo}",
+            usuario=g.current_user,
+        )
+        registrar_auditoria("REINGRESAR_EXPEDIENTE", "expediente", id, {"nomenclatura": nomenclatura_ext, "motivo": motivo})
+        resp = query(
+            "SELECT e.*, c.nombre AS comision_nombre FROM expediente e LEFT JOIN comision c ON c.ID_Comision = e.ID_Comision WHERE e.ID_Expediente = %s",
+            (id,),
+            one=True,
+        )
+        out = _enriquecer_expediente(resp)
+        out["nomenclatura_reingreso"] = nomenclatura_ext
+        out["historial"] = query("SELECT * FROM expediente_historial WHERE ID_Expediente = %s ORDER BY fecha DESC, ID_Historial DESC", (id,))
+        return jsonify(out), 200
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al reingresar expediente: {str(e)}"}), 500
 
@@ -285,12 +443,11 @@ def subir_adjunto_expediente(id):
         if "file" not in request.files:
             return jsonify({"error": "Debe adjuntar un archivo en el campo 'file'."}), 400
         f = request.files["file"]
-        if not f or not f.filename:
-            return jsonify({"error": "Archivo inválido."}), 400
+        validar_archivo_subido(f)
 
         tipo_adj = (request.form.get("tipo") or "inicial").strip()
-        if tipo_adj not in ("inicial", "anexo_reingreso", "informe", "dictamen"):
-            tipo_adj = "inicial"
+        if tipo_adj not in TIPOS_ADJUNTO:
+            return jsonify({"error": f"Tipo de adjunto inválido. Permitidos: {', '.join(TIPOS_ADJUNTO)}."}), 400
 
         saved = save_local_file(file_storage=f, filename=f.filename)
         drive_res = upload_to_drive_or_local(saved["rutaLocal"], f"EXP-{id}_{f.filename}", f.mimetype or "application/octet-stream")
@@ -328,6 +485,8 @@ def subir_adjunto_expediente(id):
         )
         registrar_auditoria("SUBIR_ADJUNTO_EXPEDIENTE", "expediente_adjunto", adj_id, f.filename)
         return jsonify({"mensaje": "Archivo adjuntado correctamente", "adjunto": query("SELECT * FROM expediente_adjunto WHERE ID_Adjunto = %s", (adj_id,), one=True), "storage": drive_res["storage"]}), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al adjuntar archivo: {str(e)}"}), 500
 
@@ -412,6 +571,8 @@ def obtener_trazabilidad_expediente(id):
 @token_required
 def exportar_trazabilidad_expediente(id):
     fmt = (request.args.get("formato") or "pdf").lower()
+    if fmt not in ("pdf", "xlsx", "excel"):
+        raise ValidationError("Formato inválido. Use 'pdf' o 'xlsx'.")
     exp = query(
         "SELECT e.*, c.nombre AS comision_nombre FROM expediente e LEFT JOIN comision c ON c.ID_Comision = e.ID_Comision WHERE e.ID_Expediente = %s",
         (id,),
@@ -448,11 +609,15 @@ def exportar_trazabilidad_expediente(id):
 @roles_required("administrador", "secretaria")
 def eliminar_expediente(id):
     try:
-        existente = query("SELECT * FROM expediente WHERE ID_Expediente = %s", (id,), one=True)
+        existente = query("SELECT * FROM expediente WHERE ID_Expediente = %s AND COALESCE(eliminado, 0) = 0", (id,), one=True)
         if not existente:
             return jsonify({"error": "Expediente no encontrado"}), 404
-        execute("DELETE FROM expediente WHERE ID_Expediente = %s", (id,))
-        registrar_auditoria("ELIMINAR_EXPEDIENTE", "expediente", id, existente.get("numeroExpediente"))
-        return jsonify({"mensaje": "Expediente eliminado correctamente"}), 200
+        # RNF-LEGAL-04: Borrado lógico para garantizar retención mínima de 10 años
+        execute(
+            "UPDATE expediente SET eliminado = 1, fecha_eliminacion = %s, eliminado_por = %s WHERE ID_Expediente = %s",
+            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), g.current_user["ID_Usuario"], id),
+        )
+        registrar_auditoria("ELIMINAR_EXPEDIENTE_LOGICA", "expediente", id, f"{existente.get('numeroExpediente')} archivado (retención 10 años)")
+        return jsonify({"mensaje": "Expediente archivado correctamente (retención histórica 10 años - RNF-LEGAL-04).", "borrado_logico": True}), 200
     except Exception as e:
         return jsonify({"error": f"Error al eliminar expediente: {str(e)}"}), 500

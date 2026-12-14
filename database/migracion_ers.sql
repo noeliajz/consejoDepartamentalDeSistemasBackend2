@@ -191,5 +191,42 @@ INSERT INTO `parametros_sistema` (`clave`, `valor`, `descripcion`, `tipoDato`) V
   ('dias_habiles_citacion', '5', 'Anticipación mínima en días hábiles para citaciones (art. 18 inc. e)', 'int'),
   ('limite_reuniones_ordinarias_anio', '8', 'Límite anual de reuniones ordinarias del Consejo (RF-REU-03/04)', 'int'),
   ('max_intentos_login', '3', 'Intentos fallidos consecutivos antes de bloquear la cuenta (RF-US-04)', 'int'),
+  ('formatos_adjuntos_permitidos', 'pdf,docx,xlsx,jpg,jpeg,png', 'Formatos admitidos para archivos adjuntos de expedientes y Drive (RF-EXP-11 / RF-SYA-03)', 'string'),
+  ('tamano_max_adjunto_mb', '10', 'Tamaño máximo por archivo adjunto en MB (RF-EXP-11)', 'int'),
   ('constitucion_composicion', '{"total":11,"director":1,"docente":5,"estudiante":3,"graduado":2}', 'Composición reglamentaria del Consejo Departamental (RF-CONS-06)', 'json')
 ON DUPLICATE KEY UPDATE `valor` = VALUES(`valor`), `descripcion` = VALUES(`descripcion`);
+
+-- 14. RETENCION 10 ANIOS (SOFT DELETE — RNF-LEGAL-04), LEY 27.457 (RNF-LEGAL-01) Y HORA PROGRAMADA (RF-REU-02)
+ALTER TABLE `usuario`
+  ADD COLUMN IF NOT EXISTS `consentimiento_datos` TINYINT(1) NOT NULL DEFAULT 0 AFTER `fecha_actualizacion`,
+  ADD COLUMN IF NOT EXISTS `fecha_consentimiento` DATETIME NULL AFTER `consentimiento_datos`,
+  ADD COLUMN IF NOT EXISTS `anonimizado` TINYINT(1) NOT NULL DEFAULT 0 AFTER `fecha_consentimiento`,
+  ADD COLUMN IF NOT EXISTS `eliminado` TINYINT(1) NOT NULL DEFAULT 0 AFTER `anonimizado`,
+  ADD COLUMN IF NOT EXISTS `fecha_eliminacion` DATETIME NULL AFTER `eliminado`,
+  ADD COLUMN IF NOT EXISTS `eliminado_por` INT(11) NULL AFTER `fecha_eliminacion`;
+
+ALTER TABLE `consejero`
+  ADD COLUMN IF NOT EXISTS `eliminado` TINYINT(1) NOT NULL DEFAULT 0 AFTER `fechaCierreMandato`,
+  ADD COLUMN IF NOT EXISTS `fecha_eliminacion` DATETIME NULL AFTER `eliminado`,
+  ADD COLUMN IF NOT EXISTS `eliminado_por` INT(11) NULL AFTER `fecha_eliminacion`;
+
+ALTER TABLE `reunion`
+  ADD COLUMN IF NOT EXISTS `horaProgramada` VARCHAR(10) NULL AFTER `fecha`,
+  ADD COLUMN IF NOT EXISTS `eliminado` TINYINT(1) NOT NULL DEFAULT 0 AFTER `observaciones`,
+  ADD COLUMN IF NOT EXISTS `fecha_eliminacion` DATETIME NULL AFTER `eliminado`,
+  ADD COLUMN IF NOT EXISTS `eliminado_por` INT(11) NULL AFTER `fecha_eliminacion`;
+
+ALTER TABLE `expediente`
+  ADD COLUMN IF NOT EXISTS `eliminado` TINYINT(1) NOT NULL DEFAULT 0 AFTER `drive_url`,
+  ADD COLUMN IF NOT EXISTS `fecha_eliminacion` DATETIME NULL AFTER `eliminado`,
+  ADD COLUMN IF NOT EXISTS `eliminado_por` INT(11) NULL AFTER `fecha_eliminacion`;
+
+ALTER TABLE `acta`
+  ADD COLUMN IF NOT EXISTS `eliminado` TINYINT(1) NOT NULL DEFAULT 0 AFTER `drive_url`,
+  ADD COLUMN IF NOT EXISTS `fecha_eliminacion` DATETIME NULL AFTER `eliminado`,
+  ADD COLUMN IF NOT EXISTS `eliminado_por` INT(11) NULL AFTER `fecha_eliminacion`;
+
+ALTER TABLE `disposicion`
+  ADD COLUMN IF NOT EXISTS `eliminado` TINYINT(1) NOT NULL DEFAULT 0 AFTER `drive_url`,
+  ADD COLUMN IF NOT EXISTS `fecha_eliminacion` DATETIME NULL AFTER `eliminado`,
+  ADD COLUMN IF NOT EXISTS `eliminado_por` INT(11) NULL AFTER `fecha_eliminacion`;

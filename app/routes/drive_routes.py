@@ -4,6 +4,7 @@ from flask import Blueprint, Response, jsonify, redirect, request
 
 from app.services.audit_service import registrar_auditoria
 from app.services.auth_service import roles_required, token_required
+from app.services.validation_service import FieldValidator, ValidationError, validar_archivo_subido
 from app.services.drive_service import (
     _default_frontend_url,
     complete_oauth_callback,
@@ -101,8 +102,7 @@ def upload_file_route():
         if "file" not in request.files:
             return jsonify({"error": "No se recibió archivo ('file')"}), 400
         f = request.files["file"]
-        if not f or not f.filename:
-            return jsonify({"error": "Nombre de archivo inválido"}), 400
+        validar_archivo_subido(f)
         saved = save_local_file(file_storage=f, filename=f.filename)
         res = upload_to_drive_or_local(saved["rutaLocal"], f.filename, f.mimetype or "application/octet-stream")
         registrar_auditoria("SUBIR_ARCHIVO_DRIVE", "drive", res.get("driveFileId") or saved["nombreArchivo"], f.filename)
@@ -112,6 +112,8 @@ def upload_file_route():
             else "Archivo guardado en respaldo local (conectá Google Drive para subirlo a la nube)."
         )
         return jsonify({"mensaje": msg, **res}), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al subir archivo: {str(e)}"}), 500
 
@@ -148,8 +150,9 @@ def delete_file_route(file_id):
 @drive_bp.route("/create-doc", methods=["POST"])
 @roles_required("administrador", "director", "secretaria")
 def create_doc_route():
-    data = request.get_json(silent=True) or {}
-    title = data.get("title") or "Documento Consejo Departamental UTN-FRT"
+    v = FieldValidator(request.get_json(silent=True) or {})
+    title = v.string("title", "Título del documento", min_len=2, max_len=150, default="Documento Consejo Departamental UTN-FRT")
+    v.raise_if_errors()
     service = get_drive_service()
     if not service:
         return jsonify({"error": "Google Drive no está autenticado. Conectá Google Drive primero."}), 400
@@ -168,8 +171,9 @@ def create_doc_route():
 @drive_bp.route("/create-sheet", methods=["POST"])
 @roles_required("administrador", "director", "secretaria")
 def create_sheet_route():
-    data = request.get_json(silent=True) or {}
-    title = data.get("title") or "Planilla Consejo Departamental UTN-FRT"
+    v = FieldValidator(request.get_json(silent=True) or {})
+    title = v.string("title", "Título de la planilla", min_len=2, max_len=150, default="Planilla Consejo Departamental UTN-FRT")
+    v.raise_if_errors()
     service = get_drive_service()
     if not service:
         return jsonify({"error": "Google Drive no está autenticado. Conectá Google Drive primero."}), 400

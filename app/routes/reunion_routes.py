@@ -4,6 +4,7 @@ from app.controllers.reunion_controller import (
     cerrar_sesion_reunion,
     comparativa_convocados_presentes,
     crear_reunion,
+    descargar_pdf_orden_dia,
     eliminar_reunion,
     generar_orden_del_dia,
     iniciar_sesion_reunion,
@@ -23,4 +24,5 @@ reunion_bp.route("/reuniones/<int:id>", methods=["DELETE"])(eliminar_reunion)
 reunion_bp.route("/reuniones/<int:id>/iniciar", methods=["POST"])(iniciar_sesion_reunion)
 reunion_bp.route("/reuniones/<int:id>/cerrar", methods=["POST"])(cerrar_sesion_reunion)
 reunion_bp.route("/reuniones/<int:id>/orden-dia", methods=["POST"])(generar_orden_del_dia)
+reunion_bp.route("/reuniones/<int:id>/orden-dia/pdf", methods=["GET"])(descargar_pdf_orden_dia)
 reunion_bp.route("/reuniones/<int:id>/comparativa", methods=["GET"])(comparativa_convocados_presentes)

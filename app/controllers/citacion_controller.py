@@ -8,19 +8,40 @@ from app.services.notification_service import (
     calcular_dias_habiles,
     registrar_y_enviar_notificacion,
 )
+from app.services.validation_service import FieldValidator, ValidationError, parse_query_int
+
+CANALES_VALIDOS = {"whatsapp", "email", "correo", "mail", "wsp", "wa"}
+
+
+def _validar_canales(raw_canales, default=("email", "whatsapp")):
+    if not raw_canales:
+        return list(default)
+    if isinstance(raw_canales, str):
+        raw_canales = [raw_canales]
+    if not isinstance(raw_canales, list):
+        raise ValidationError("El campo 'canales' debe ser una lista de canales válidos ('whatsapp', 'email').", fields={"canales": "Formato inválido."})
+    validos = []
+    for c in raw_canales:
+        cn = str(c).strip().lower()
+        if cn not in CANALES_VALIDOS:
+            raise ValidationError(f"Canal de envío inválido: '{c}'. Use 'whatsapp' o 'email'.", fields={"canales": "Canal no soportado."})
+        validos.append(cn)
+    if not validos:
+        raise ValidationError("Debe seleccionar al menos un canal de envío.", fields={"canales": "Seleccione al menos un canal."})
+    return validos
 
 
 @roles_required("administrador", "director", "secretaria")
 def crear_citacion():
     try:
         data = request.get_json(silent=True) or {}
-        id_consejero = data.get("ID_Consejero")
-        id_reunion = data.get("ID_Reunion")
-        canales = data.get("canales") or [data.get("canal") or "WhatsApp"]
-        if isinstance(canales, str):
-            canales = [canales]
-        if not id_consejero or not id_reunion:
-            return jsonify({"error": "ID_Consejero e ID_Reunion son obligatorios."}), 400
+        v = FieldValidator(data)
+        id_consejero = v.integer("ID_Consejero", "Consejero", required=True, min_val=1)
+        id_reunion = v.integer("ID_Reunion", "Reunión", required=True, min_val=1)
+        mensaje_in = v.string("mensaje", "Mensaje", max_len=2000)
+        forzar = v.boolean("forzar", "Permitir envío excepcional", default=False)
+        v.raise_if_errors()
+        canales = _validar_canales(data.get("canales") or data.get("canal"), default=("whatsapp",))
 
         reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (id_reunion,), one=True)
         cons = query(
@@ -30,25 +51,25 @@ def crear_citacion():
         )
         if not reunion or not cons:
             return jsonify({"error": "Reunión o consejero no encontrado."}), 404
-        if cons.get("estado") != "Activo" or consejero_en_licencia(int(id_consejero)):
+        if cons.get("estado") != "Activo" or consejero_en_licencia(id_consejero):
             return jsonify({"error": "Solo se puede citar a consejeros con estado Activo y sin licencia vigente (RF-REU-05)."}), 409
 
         hoy = date.today()
         f_reunion = reunion["fecha"] if isinstance(reunion["fecha"], date) else date.fromisoformat(str(reunion["fecha"])[:10])
         dias_hab = calcular_dias_habiles(hoy, f_reunion)
         min_dias = obtener_parametro("dias_habiles_citacion", 5)
-        if dias_hab < min_dias and reunion.get("subtipo") == "Ordinaria" and not data.get("forzar"):
+        if dias_hab < min_dias and reunion.get("subtipo") == "Ordinaria" and not forzar:
             return jsonify({
                 "error": f"Las citaciones ordinarias requieren al menos {min_dias} días hábiles de anticipación (actual: {dias_hab}).",
                 "dias_habiles": dias_hab,
                 "minimo_requerido": min_dias,
             }), 400
 
-        mensaje = data.get("mensaje") or (
+        mensaje = mensaje_in or (
             f"UTN-FRT | Consejo Departamental de Sistemas: Se le cita a reunión {reunion.get('tipo')} ({reunion.get('subtipo')}) "
             f"para el día {f_reunion.strftime('%d/%m/%Y')} en {reunion.get('lugar')}. Por favor confirmar asistencia."
         )
-        canal_str = ", ".join(canales)
+        canal_str = ", ".join(canales)[:50]
         cid = execute(
             """
             INSERT INTO citacion (ID_Consejero, ID_Reunion, fechaEnvio, fechaReunion, canal, diasAnticipacion, estado, mensaje, enviadoPor)
@@ -65,6 +86,8 @@ def crear_citacion():
         )
         registrar_auditoria("CREAR_CITACION", "citacion", cid, {"ID_Reunion": id_reunion, "ID_Consejero": id_consejero, "canales": canales})
         return jsonify({"mensaje": "Citación emitida", "ID_Citacion": cid, "envios": envios}), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al crear citación: {str(e)}"}), 500
 
@@ -74,10 +97,14 @@ def convocar_consejo_reunion():
     """RF-CONS-04 / RF-REU-05 / RF-COM-03: Convoca masivamente a todos los consejeros activos (y miembros de comisión si aplica)."""
     try:
         data = request.get_json(silent=True) or {}
-        id_reunion = data.get("ID_Reunion")
-        canales = data.get("canales") or ["email", "whatsapp"]
-        if not id_reunion:
-            return jsonify({"error": "ID_Reunion es obligatorio"}), 400
+        v = FieldValidator(data)
+        id_reunion = v.integer("ID_Reunion", "Reunión", required=True, min_val=1)
+        asunto_in = v.string("asunto", "Asunto", max_len=200)
+        mensaje_in = v.string("mensaje", "Mensaje", max_len=2000)
+        forzar = v.boolean("forzar", "Permitir envío excepcional", default=False)
+        v.raise_if_errors()
+        canales = _validar_canales(data.get("canales"), default=("email", "whatsapp"))
+
         reunion = query("SELECT * FROM reunion WHERE ID_Reunion = %s", (id_reunion,), one=True)
         if not reunion:
             return jsonify({"error": "Reunión no encontrada"}), 404
@@ -86,7 +113,7 @@ def convocar_consejo_reunion():
         f_reunion = reunion["fecha"] if isinstance(reunion["fecha"], date) else date.fromisoformat(str(reunion["fecha"])[:10])
         dias_hab = calcular_dias_habiles(hoy, f_reunion)
         min_dias = obtener_parametro("dias_habiles_citacion", 5)
-        if dias_hab < min_dias and reunion.get("subtipo") == "Ordinaria" and not data.get("forzar"):
+        if dias_hab < min_dias and reunion.get("subtipo") == "Ordinaria" and not forzar:
             if f_reunion < hoy:
                 msg_err = (
                     f"La reunión seleccionada ya pasó ({f_reunion.strftime('%d/%m/%Y')}; 0 días hábiles, "
@@ -130,14 +157,14 @@ def convocar_consejo_reunion():
         if not activos_sin_lic:
             return jsonify({"error": "No hay consejeros activos disponibles para convocar."}), 400
 
-        mensaje = data.get("mensaje") or (
+        mensaje = mensaje_in or (
             f"UTN-FRT | Consejo Departamental de Sistemas: Se le convoca a reunión {reunion.get('tipo')} ({reunion.get('subtipo')}) "
             f"el día {f_reunion.strftime('%d/%m/%Y')} en {reunion.get('lugar')}."
         )
-        asunto = data.get("asunto") or f"Citación Sesión {reunion.get('subtipo')} ({f_reunion.strftime('%d/%m/%Y')}) — UTN FRT"
+        asunto = asunto_in or f"Citación Sesión {reunion.get('subtipo')} ({f_reunion.strftime('%d/%m/%Y')}) — UTN FRT"
 
         detalle = []
-        canal_str = ", ".join(canales)
+        canal_str = ", ".join(canales)[:50]
         for cons in activos_sin_lic:
             cid = execute(
                 """
@@ -161,13 +188,15 @@ def convocar_consejo_reunion():
             "total_convocados": len(activos_sin_lic),
             "detalle": detalle,
         }), 201
+    except ValidationError:
+        raise
     except Exception as e:
         return jsonify({"error": f"Error al convocar reunión: {str(e)}"}), 500
 
 
 @token_required
 def obtener_citaciones():
-    id_reunion = request.args.get("ID_Reunion")
+    id_reunion = parse_query_int(request.args.get("ID_Reunion"), "ID_Reunion", min_val=1)
     sql = """
         SELECT ci.*, u.nombre, u.apellido, u.mail, u.celular, r.tipo AS reunion_tipo, r.subtipo AS reunion_subtipo, r.lugar
         FROM citacion ci
@@ -198,12 +227,13 @@ def actualizar_citacion(id):
     if not existente:
         return jsonify({"error": "Citación no encontrada"}), 404
     data = request.get_json(silent=True) or {}
-    execute("UPDATE citacion SET canal = %s, estado = %s, mensaje = %s WHERE ID_Citacion = %s", (
-        data.get("canal", existente["canal"]),
-        data.get("estado", existente.get("estado", "Enviada")),
-        data.get("mensaje", existente.get("mensaje")),
-        id,
-    ))
+    v = FieldValidator(data)
+    canal = v.string("canal", "Canal", max_len=50) if "canal" in data else existente["canal"]
+    estado = v.enum("estado", "Estado", ("Pendiente", "Enviada", "Parcial", "Error")) if "estado" in data else existente.get("estado", "Enviada")
+    mensaje = v.string("mensaje", "Mensaje", max_len=2000) if "mensaje" in data else existente.get("mensaje")
+    v.raise_if_errors()
+
+    execute("UPDATE citacion SET canal = %s, estado = %s, mensaje = %s WHERE ID_Citacion = %s", (canal, estado, mensaje, id))
     return obtener_citacion_por_id(id)
 
 
